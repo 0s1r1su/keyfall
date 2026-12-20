@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Deep obsidian background -->
+    <path
+        android:fillColor="#FF141418"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Subtle vertical lane hairlines -->
+    <path
+        android:strokeColor="#22FFFFFF"
+        android:strokeWidth="0.9"
+        android:pathData="M39.5,0 L39.5,108 M54,0 L54,108 M68.5,0 L68.5,108" />
+</vector>
