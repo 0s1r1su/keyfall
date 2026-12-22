@@ -6,7 +6,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.keyfall.app.audio.AudioBeatAnalyzer
 import com.keyfall.app.audio.TimedBeatNote
+import com.keyfall.app.game.ChartGenerator
 import com.keyfall.app.game.Difficulty
+import com.keyfall.app.game.HoldNode
 import com.keyfall.app.game.Track
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +20,10 @@ import java.util.UUID
  */
 class CustomTrackRepository(private val context: Context) {
 
+    private companion object {
+        const val BEATMAP_VERSION = 3
+    }
+
     private val tracksDir: File = File(context.filesDir, "custom_tracks").apply { mkdirs() }
     private val indexFile: File = File(tracksDir, "tracks.json")
 
@@ -26,31 +32,41 @@ class CustomTrackRepository(private val context: Context) {
         return try {
             val root = JSONArray(indexFile.readText())
             val list = ArrayList<Track>(root.length())
+            var needsMigrationSave = false
             for (i in 0 until root.length()) {
                 val obj = root.getJSONObject(i)
                 val audioPath = obj.getString("audioFilePath")
                 if (!File(audioPath).exists()) continue
 
                 val notesArr = obj.getJSONArray("timedNotes")
-                val timedNotes = ArrayList<TimedBeatNote>(notesArr.length())
+                val parsedNotes = ArrayList<TimedBeatNote>(notesArr.length())
                 for (j in 0 until notesArr.length()) {
-                    val n = notesArr.getJSONObject(j)
-                    timedNotes.add(
-                        TimedBeatNote(
-                            timeSec = n.getDouble("t").toFloat(),
-                            durationSec = n.optDouble("d", 0.0).toFloat(),
-                            lane = n.optInt("l", 0).coerceIn(0, 3),
-                        )
-                    )
+                    parsedNotes.add(decodeBeatNote(notesArr.getJSONObject(j)))
                 }
 
                 val diff = Difficulty.entries.firstOrNull { it.name == obj.optString("difficulty") }
                     ?: Difficulty.MEDIUM
-                val baseSpeed = when (diff) {
-                    Difficulty.EASY -> 0.64f
-                    Difficulty.MEDIUM -> 0.74f
-                    Difficulty.HARD -> 0.86f
-                    Difficulty.ENDLESS -> 0.74f
+                val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(diff)
+                val beatmapVersion = obj.optInt("beatmapVersion", 1)
+                val finalNotes = if (beatmapVersion < BEATMAP_VERSION) {
+                    needsMigrationSave = true
+                    val cleanedForMigration = parsedNotes.map { note ->
+                        note.copy(
+                            durationSec = if (note.isLong) note.durationSec.coerceAtMost(0.85f) else 0f,
+                            holdPath = emptyList(),
+                        )
+                    }
+                    ChartGenerator.rebalanceAndEnrichTimedNotes(
+                        notes = cleanedForMigration,
+                        difficulty = diff,
+                        baseSpeed = baseSpeed,
+                    )
+                } else {
+                    parsedNotes
+                }
+                if (finalNotes.isEmpty()) {
+                    needsMigrationSave = true
+                    continue
                 }
 
                 list.add(
@@ -65,9 +81,15 @@ class CustomTrackRepository(private val context: Context) {
                         notes = emptyList(),
                         audioFilePath = audioPath,
                         durationSec = obj.getDouble("durationSec").toFloat(),
-                        timedNotes = timedNotes,
+                        timedNotes = finalNotes,
                     )
                 )
+            }
+            if (needsMigrationSave) {
+                try {
+                    saveAll(list)
+                } catch (_: Exception) {
+                }
             }
             list
         } catch (_: Exception) {
@@ -124,12 +146,7 @@ class CustomTrackRepository(private val context: Context) {
 
         require(beatmap.notes.isNotEmpty()) { "В файле не удалось распознать ритм" }
 
-        val baseSpeed = when (difficulty) {
-            Difficulty.EASY -> 0.64f
-            Difficulty.MEDIUM -> 0.74f
-            Difficulty.HARD -> 0.86f
-            Difficulty.ENDLESS -> 0.74f
-        }
+        val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(difficulty)
 
         val newTrack = Track(
             id = id,
@@ -172,21 +189,69 @@ class CustomTrackRepository(private val context: Context) {
                 put("difficulty", t.difficulty.name)
                 put("audioFilePath", path)
                 put("durationSec", t.durationSec.toDouble())
+                put("beatmapVersion", BEATMAP_VERSION)
                 val notesArr = JSONArray()
                 for (n in t.timedNotes) {
-                    notesArr.put(
-                        JSONObject().apply {
-                            put("t", n.timeSec.toDouble())
-                            put("d", n.durationSec.toDouble())
-                            put("l", n.lane)
-                        }
-                    )
+                    notesArr.put(encodeBeatNote(n))
                 }
                 put("timedNotes", notesArr)
             }
             root.put(obj)
         }
         indexFile.writeText(root.toString())
+    }
+
+    private fun decodeBeatNote(n: JSONObject): TimedBeatNote {
+        val hpArr = n.optJSONArray("hp")
+        val holdPath = if (hpArr != null && hpArr.length() > 0) {
+            List(hpArr.length()) { k ->
+                val hn = hpArr.getJSONObject(k)
+                HoldNode(
+                    progress = hn.optDouble("p", 0.0).toFloat().coerceIn(0f, 1f),
+                    lane = hn.optInt("l", 0).coerceIn(0, 3),
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val isChord = n.optBoolean("c", false)
+        val chordLane = if (isChord) n.optInt("cl", -1).let { if (it in 0..3) it else -1 } else -1
+        return TimedBeatNote(
+            timeSec = n.getDouble("t").toFloat(),
+            durationSec = n.optDouble("d", 0.0).toFloat(),
+            lane = n.optInt("l", 0).coerceIn(0, 3),
+            holdPath = holdPath,
+            isChord = isChord,
+            chordLane = chordLane,
+            isAccompaniment = n.optBoolean("acc", false),
+        )
+    }
+
+    private fun encodeBeatNote(n: TimedBeatNote): JSONObject = JSONObject().apply {
+        put("t", n.timeSec.toDouble())
+        put("d", n.durationSec.toDouble())
+        put("l", n.lane)
+        if (n.holdPath.isNotEmpty()) {
+            val hpArr = JSONArray()
+            for (node in n.holdPath) {
+                hpArr.put(
+                    JSONObject().apply {
+                        put("p", node.progress.toDouble())
+                        put("l", node.lane)
+                    }
+                )
+            }
+            put("hp", hpArr)
+        }
+        if (n.isChord) {
+            put("c", true)
+            if (n.chordLane in 0..3) {
+                put("cl", n.chordLane)
+            }
+        }
+        if (n.isAccompaniment) {
+            put("acc", true)
+        }
     }
 
     private fun resolveDisplayName(uri: Uri): String {

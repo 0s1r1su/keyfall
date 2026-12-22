@@ -47,45 +47,58 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.keyfall.app.audio.PianoSynth
 import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.GameEngine
+import com.keyfall.app.game.GameLaunchConfig
 import com.keyfall.app.game.GameOverReason
 import com.keyfall.app.game.GamePhase
 import com.keyfall.app.game.TileState
-import com.keyfall.app.game.Track
 import com.keyfall.app.game.TrackLibrary
 import com.keyfall.app.ui.theme.KeyfallTheme
+import java.util.Locale
 import kotlin.math.sin
 
 @Composable
 fun GameScreen(
-    track: Track,
+    launchConfig: GameLaunchConfig,
     synth: PianoSynth,
     hapticsEnabled: Boolean,
     audioOffsetMs: Int,
     bestScoreBefore: Int,
-    onSaveScore: (score: Int, maxCombo: Int, rank: TrackRank) -> Boolean,
+    onTrackCompleted: (String) -> Unit = {},
+    onSaveScore: (
+        score: Int,
+        maxCombo: Int,
+        rank: TrackRank,
+        finishedMelody: Boolean,
+        isPlaylist: Boolean,
+        playlistId: String?,
+    ) -> Boolean,
     onExitToMenu: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
-    val engine = remember(track.id, audioOffsetMs) {
-        GameEngine(
-            track = track,
+    val engine = remember(launchConfig, audioOffsetMs) {
+        var engineRef: GameEngine? = null
+        val created = GameEngine(
+            track = launchConfig.primaryTrack,
             synth = synth,
             audioOffsetMs = audioOffsetMs,
             onHapticTick = { strong ->
@@ -95,8 +108,24 @@ fun GameScreen(
                     )
                 }
             },
-            onGameFinished = onSaveScore,
+            onGameFinished = { score, maxCombo, rank ->
+                val eng = engineRef
+                val finishedMelody = eng != null &&
+                    ((!eng.track.isEndless && eng.isEndlessMode) || eng.isPlaylistCompleted)
+                onSaveScore(
+                    score,
+                    maxCombo,
+                    rank,
+                    finishedMelody,
+                    launchConfig.isPlaylist,
+                    launchConfig.playlistId,
+                )
+            },
+            launchConfig = launchConfig,
+            onTrackCompleted = onTrackCompleted,
         )
+        engineRef = created
+        created
     }
 
     DisposableEffect(engine) {
@@ -161,26 +190,24 @@ fun GameScreenContent(
                             val event = awaitPointerEvent()
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
-                            when (event.type) {
-                                PointerEventType.Press -> {
-                                    event.changes.forEach { change ->
-                                        if (change.pressed && !change.previousPressed) {
-                                            val nx = (change.position.x / w).coerceIn(0f, 0.999f)
-                                            val ny = (change.position.y / h).coerceIn(0f, 1f)
-                                            engine.onPointerDown(change.id.value, nx, ny)
-                                            change.consume()
-                                        }
+                            event.changes.forEach { change ->
+                                val nx = (change.position.x / w).coerceIn(0f, 0.999f)
+                                val ny = (change.position.y / h).coerceIn(0f, 1f)
+                                when {
+                                    change.pressed && !change.previousPressed -> {
+                                        engine.onPointerDown(change.id.value, nx, ny)
+                                        change.consume()
+                                    }
+                                    !change.pressed && change.previousPressed -> {
+                                        engine.onPointerUp(change.id.value)
+                                        change.consume()
+                                    }
+                                    change.pressed && change.previousPressed &&
+                                        change.position != change.previousPosition -> {
+                                        engine.onPointerMove(change.id.value, nx, ny)
+                                        change.consume()
                                     }
                                 }
-                                PointerEventType.Release -> {
-                                    event.changes.forEach { change ->
-                                        if (!change.pressed && change.previousPressed) {
-                                            engine.onPointerUp(change.id.value)
-                                            change.consume()
-                                        }
-                                    }
-                                }
-                                else -> Unit
                             }
                         }
                     }
@@ -281,10 +308,163 @@ fun GameScreenContent(
             for (tile in engine.tiles) {
                 val rawLeft = tile.lane * laneW + tilePadX + shakeX
                 val rawTop = tile.topY * h + tilePadY
-                val rawWidth = laneW - tilePadX * 2
+                val rawWidth = (laneW - tilePadX * 2).coerceAtLeast(12f)
                 val rawHeight = (tile.height * h - tilePadY * 2).coerceAtLeast(12f)
 
                 if (rawTop > h + 40f || rawTop + rawHeight < -40f) continue
+
+                if (tile.isLong && tile.hasSlant) {
+                    val bottomYPx = rawTop + rawHeight
+                    val halfWidth = rawWidth * 0.5f
+                    val inset = halfWidth.coerceAtMost(rawHeight * 0.38f)
+                    val spanY = (rawHeight - inset * 2f).coerceAtLeast(1f)
+
+                    fun slantX(p: Float): Float =
+                        tile.centerXAtProgress(p.coerceIn(0f, 1f)) * w + shakeX
+
+                    fun slantY(p: Float): Float =
+                        (bottomYPx - inset) - p.coerceIn(0f, 1f) * spanY
+
+                    fun buildSlantPath(pStart: Float, pEnd: Float): Path {
+                        val s = pStart.coerceIn(0f, 1f)
+                        val e = pEnd.coerceIn(s, 1f)
+                        val samples = ArrayList<Float>(20)
+                        val steps = 16
+                        for (step in 0..steps) {
+                            samples.add(s + (e - s) * (step.toFloat() / steps))
+                        }
+                        for (node in tile.holdPath) {
+                            if (node.progress > s && node.progress < e) {
+                                samples.add(node.progress)
+                            }
+                        }
+                        samples.sort()
+                        val path = Path()
+                        val firstP = samples.first()
+                        path.moveTo(slantX(firstP), slantY(firstP))
+                        for (idx in 1 until samples.size) {
+                            val p = samples[idx]
+                            if (p - samples[idx - 1] > 1e-4f) {
+                                path.lineTo(slantX(p), slantY(p))
+                            }
+                        }
+                        return path
+                    }
+
+                    val fullPath = buildSlantPath(0f, 1f)
+                    val ribbonStroke = Stroke(
+                        width = rawWidth,
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                    )
+
+                    when (tile.state) {
+                        TileState.HIT -> {
+                            val anim = tile.hitAnim
+                            val fade = (1f - anim).coerceIn(0f, 1f)
+                            if (fade <= 0.01f) continue
+                            val shrunkWidth = (rawWidth - anim * 12.dp.toPx()).coerceAtLeast(4f)
+                            drawPath(
+                                path = fullPath,
+                                color = colors.tileLong.copy(alpha = fade * 0.24f),
+                                style = Stroke(
+                                    width = shrunkWidth,
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round,
+                                ),
+                            )
+                        }
+                        TileState.MISSED -> {
+                            drawPath(
+                                path = fullPath,
+                                color = colors.error,
+                                style = ribbonStroke,
+                            )
+                        }
+                        TileState.ACTIVE, TileState.HOLDING -> {
+                            val shadowOffsetPx = 4.dp.toPx()
+                            withTransform({
+                                translate(top = shadowOffsetPx)
+                            }) {
+                                drawPath(
+                                    path = fullPath,
+                                    color = colors.tileShadow,
+                                    style = ribbonStroke,
+                                )
+                            }
+
+                            drawPath(
+                                path = fullPath,
+                                color = colors.tileLong,
+                                style = ribbonStroke,
+                            )
+
+                            drawPath(
+                                path = fullPath,
+                                color = colors.tileHighlight.copy(alpha = 0.28f),
+                                style = Stroke(
+                                    width = (rawWidth - 10.dp.toPx()).coerceAtLeast(4f),
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round,
+                                ),
+                            )
+
+                            val fillFrac = tile.holdProgress.coerceIn(0f, 1f)
+                            if (fillFrac > 0.01f) {
+                                val fillColor = if (engine.multiplier >= 3) colors.gold else colors.accent
+                                val fillPath = buildSlantPath(0f, fillFrac)
+                                drawPath(
+                                    path = fillPath,
+                                    color = fillColor,
+                                    style = ribbonStroke,
+                                )
+                            }
+
+                            drawPath(
+                                path = fullPath,
+                                color = colors.tileStem,
+                                style = Stroke(
+                                    width = 3.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round,
+                                ),
+                            )
+
+                            for (node in tile.holdPath) {
+                                if (node.progress in 0.02f..0.98f) {
+                                    val kx = slantX(node.progress)
+                                    val ky = slantY(node.progress)
+                                    drawCircle(
+                                        color = colors.tileText.copy(alpha = 0.72f),
+                                        radius = 4.5.dp.toPx(),
+                                        center = Offset(kx, ky),
+                                    )
+                                }
+                            }
+
+                            val indicatorP = if (tile.state == TileState.HOLDING) fillFrac else 0f
+                            val ringX = slantX(indicatorP)
+                            val ringY = slantY(indicatorP)
+                            val dotColor = if (tile.state == TileState.HOLDING) {
+                                Color.White
+                            } else {
+                                colors.tileText.copy(alpha = 0.88f)
+                            }
+                            drawCircle(
+                                color = dotColor,
+                                radius = 7.dp.toPx(),
+                                center = Offset(ringX, ringY),
+                            )
+                            drawCircle(
+                                color = dotColor.copy(alpha = 0.38f),
+                                radius = 13.dp.toPx(),
+                                center = Offset(ringX, ringY),
+                                style = Stroke(width = 1.8.dp.toPx()),
+                            )
+                        }
+                    }
+                    continue
+                }
 
                 when (tile.state) {
                     TileState.HIT -> {
@@ -492,7 +672,7 @@ fun GameScreenContent(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 132.dp),
+                    .padding(top = if (engine.isPlaylistMode) 158.dp else 132.dp),
                 shape = RoundedCornerShape(999.dp),
                 color = colors.buttonBg.copy(alpha = engine.speedBannerAlpha * 0.94f),
             ) {
@@ -515,7 +695,7 @@ fun GameScreenContent(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 142.dp),
+                .padding(top = if (engine.isPlaylistMode) 166.dp else 142.dp),
         ) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -626,6 +806,31 @@ private fun GameTopHud(
             }
         }
 
+        if (engine.isPlaylistMode) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.card.copy(alpha = 0.90f),
+                    border = BorderStroke(1.dp, colors.hairline),
+                ) {
+                    Text(
+                        text = "${engine.playlistIndex + 1}/${engine.playlistTotal} · ${engine.track.title}",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -692,11 +897,12 @@ private fun GameTopHud(
                 color = if (engine.isEndlessMode) colors.accentSoft.copy(alpha = 0.95f) else colors.card.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, if (engine.isEndlessMode) colors.accent.copy(alpha = 0.4f) else colors.hairline),
             ) {
+                val formattedSpeed = String.format(Locale.US, "%.2f×", engine.speedRatio)
                 Text(
                     text = if (engine.isEndlessMode) {
-                        "∞ " + String.format("%.1f×", engine.speedRatio)
+                        "∞ $formattedSpeed"
                     } else {
-                        String.format("%.1f×", engine.speedRatio)
+                        formattedSpeed
                     },
                     style = TextStyle(
                         fontSize = 12.sp,
@@ -824,10 +1030,16 @@ private fun GameOverOverlay(
     } else {
         0
     }
-    val reasonLabel = when (engine.gameOverReason) {
-        GameOverReason.MISSED_TILE -> "Плитка ускользнула"
-        GameOverReason.WRONG_TAP -> "Промах мимо плитки"
-        null -> "Финиш"
+    val reasonLabel = when {
+        engine.isPlaylistCompleted -> "ПЛЕЙЛИСТ ПРОЙДЕН"
+        engine.gameOverReason == GameOverReason.MISSED_TILE -> "Плитка ускользнула"
+        engine.gameOverReason == GameOverReason.WRONG_TAP -> "Промах мимо плитки"
+        else -> "Финиш"
+    }
+    val overlayTitle = if (engine.isPlaylistMode && !engine.playlistName.isNullOrBlank()) {
+        engine.playlistName!!
+    } else {
+        engine.track.title
     }
 
     Box(
@@ -876,15 +1088,27 @@ private fun GameOverOverlay(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.6.sp,
-                    color = colors.textLight,
+                    color = if (engine.isPlaylistCompleted) colors.ok else colors.textLight,
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = engine.track.title,
+                    text = overlayTitle,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     color = colors.textPrimary,
                 )
+                if (engine.isPlaylistMode) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (engine.isPlaylistCompleted) {
+                            "${engine.playlistTotal} из ${engine.playlistTotal} треков"
+                        } else {
+                            "Трек ${engine.playlistIndex + 1}/${engine.playlistTotal} · ${engine.track.title}"
+                        },
+                        fontSize = 12.sp,
+                        color = colors.textMuted,
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(14.dp))
 

@@ -2,6 +2,23 @@ package com.keyfall.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.keyfall.app.game.SpeedProgression
+
+object CompletionAndSpeedPolicy {
+    fun clampStartSpeed(multiplier: Float): Float =
+        multiplier.coerceIn(
+            SpeedProgression.MIN_START_MULTIPLIER,
+            SpeedProgression.MAX_START_MULTIPLIER,
+        )
+
+    fun isSpeedSelectionUnlocked(trackId: String, completedTrackIds: Set<String>): Boolean =
+        trackId in completedTrackIds
+
+    fun isPlaylistSpeedSelectionUnlocked(
+        trackIds: Collection<String>,
+        completedTrackIds: Set<String>,
+    ): Boolean = trackIds.isNotEmpty() && trackIds.all { it in completedTrackIds }
+}
 
 enum class TrackRank(val label: String, val order: Int) {
     NONE("", 0),
@@ -79,5 +96,58 @@ class ScoreRepository(context: Context) {
 
     fun setAudioOffsetMs(offsetMs: Int) {
         prefs.edit().putInt("audio_offset_ms", offsetMs.coerceIn(-150, 150)).apply()
+    }
+
+    fun isTrackCompleted(trackId: String): Boolean =
+        prefs.getBoolean("completed_$trackId", false)
+
+    fun markTrackCompleted(trackId: String) {
+        prefs.edit().putBoolean("completed_$trackId", true).apply()
+    }
+
+    fun getCompletedTrackIds(trackIds: Collection<String>): Set<String> =
+        trackIds.filterTo(LinkedHashSet()) { isTrackCompleted(it) }
+
+    fun getAllCompletedTrackIds(): Set<String> {
+        val result = LinkedHashSet<String>()
+        for ((key, value) in prefs.all) {
+            if (key.startsWith("completed_") && value == true) {
+                result.add(key.removePrefix("completed_"))
+            }
+        }
+        return result
+    }
+
+    fun getPreferredStartSpeed(trackId: String): Float =
+        CompletionAndSpeedPolicy.clampStartSpeed(
+            prefs.getFloat("start_speed_$trackId", SpeedProgression.MIN_START_MULTIPLIER)
+        )
+
+    fun setPreferredStartSpeed(trackId: String, multiplier: Float) {
+        prefs.edit()
+            .putFloat("start_speed_$trackId", CompletionAndSpeedPolicy.clampStartSpeed(multiplier))
+            .apply()
+    }
+
+    fun getPlaylistBestScore(playlistId: String): Int =
+        prefs.getInt("playlist_best_score_$playlistId", 0)
+
+    fun savePlaylistScoreIfBest(playlistId: String, score: Int): Boolean {
+        val prev = getPlaylistBestScore(playlistId)
+        if (score > prev) {
+            prefs.edit().putInt("playlist_best_score_$playlistId", score).apply()
+            return true
+        }
+        return false
+    }
+
+    fun getPlaylistBestRank(playlistId: String): TrackRank =
+        TrackRank.fromName(prefs.getString("playlist_best_rank_$playlistId", null))
+
+    fun savePlaylistRankIfBest(playlistId: String, rank: TrackRank) {
+        val prev = getPlaylistBestRank(playlistId)
+        if (rank.order > prev.order) {
+            prefs.edit().putString("playlist_best_rank_$playlistId", rank.name).apply()
+        }
     }
 }

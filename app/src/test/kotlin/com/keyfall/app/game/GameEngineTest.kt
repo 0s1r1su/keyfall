@@ -1,13 +1,100 @@
 package com.keyfall.app.game
 
+import com.keyfall.app.audio.AudioClockController
 import com.keyfall.app.audio.PianoSynth
 import com.keyfall.app.audio.TimedBeatNote
 import com.keyfall.app.data.TrackRank
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GameEngineTest {
+
+    private class FakeAudioClockController(
+        private val trackDurationsByPath: Map<String, Float> = emptyMap(),
+    ) : AudioClockController {
+        override var isPlaying: Boolean = false
+            private set
+        override var hasCompleted: Boolean = false
+
+        var currentTimeSec: Float = 0f
+        var currentFilePath: String? = null
+        var prepareCount: Int = 0
+        var startCount: Int = 0
+        var startedSpeed: Float = 1.0f
+        val standbyPreparedPaths = mutableListOf<String>()
+        var activateStandbyCount: Int = 0
+        val speedHistory = mutableListOf<Float>()
+        var currentRate: Float = 1.0f
+
+        override fun prepare(filePath: String, muted: Boolean) {
+            prepareCount++
+            currentFilePath = filePath
+            currentTimeSec = 0f
+            isPlaying = false
+            hasCompleted = false
+        }
+
+        override fun start(speed: Float) {
+            startCount++
+            startedSpeed = speed
+            currentRate = speed
+            speedHistory.add(speed)
+            currentTimeSec = 0f
+            isPlaying = true
+            hasCompleted = false
+        }
+
+        override fun setPlaybackSpeed(speed: Float) {
+            currentRate = speed
+            if (speedHistory.lastOrNull() != speed) {
+                speedHistory.add(speed)
+            }
+        }
+
+        override fun pause() {
+            isPlaying = false
+        }
+
+        override fun resume() {
+            isPlaying = true
+        }
+
+        override fun stopAndReset() {
+            isPlaying = false
+            hasCompleted = false
+            currentTimeSec = 0f
+        }
+
+        override fun pollSmoothTimeSec(dt: Float): Float {
+            if (isPlaying && !hasCompleted) {
+                currentTimeSec += dt * currentRate
+                val dur = trackDurationsByPath[currentFilePath]
+                if (dur != null && currentTimeSec >= dur) {
+                    currentTimeSec = dur
+                    hasCompleted = true
+                    isPlaying = false
+                }
+            }
+            return currentTimeSec
+        }
+
+        override fun prepareStandbyAsync(filePath: String, muted: Boolean) {
+            standbyPreparedPaths.add(filePath)
+        }
+
+        override fun activateStandbyAndStart(speed: Float) {
+            activateStandbyCount++
+            currentFilePath = standbyPreparedPaths.lastOrNull() ?: currentFilePath
+            start(speed)
+        }
+
+        override fun release() {
+            isPlaying = false
+        }
+    }
 
     private fun createEngine(): GameEngine {
         val synth = PianoSynth().apply { isMuted = true }
@@ -16,6 +103,15 @@ class GameEngineTest {
             synth = synth,
             onHapticTick = {},
             onGameFinished = { _, _, _ -> true },
+        )
+    }
+
+    private fun tapStartTile(engine: GameEngine, pointerId: Long = 1L) {
+        val startTile = engine.tiles.first { it.isStartTile }
+        engine.onPointerDown(
+            pointerId,
+            (startTile.lane + 0.5f) / GameEngine.LANE_COUNT,
+            (startTile.topY + startTile.bottomY) * 0.5f,
         )
     }
 
@@ -157,5 +253,520 @@ class GameEngineTest {
         assertEquals(TrackRank.B, TrackRank.compute(score = 70, accuracyPct = 40, finishedMelody = false))
         assertEquals(TrackRank.C, TrackRank.compute(score = 20, accuracyPct = 20, finishedMelody = false))
         assertEquals(TrackRank.NONE, TrackRank.compute(score = 5, accuracyPct = 10, finishedMelody = false))
+    }
+
+    @Test
+    fun slantedHoldAwardsPerfectBonusWhenFollowedAndBreaksEarlyWhenStationary() {
+        val slantPath = listOf(HoldNode(0f, 0), HoldNode(1f, 2))
+        val slantTrack = Track(
+            id = "slant_test",
+            title = "Slant",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.64f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/slant.flac",
+            durationSec = 3.0f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.40f, durationSec = 1.20f, lane = 0, holdPath = slantPath),
+            ),
+        )
+
+        // Case A: follow the interpolated slant with onPointerMove -> full completion + PERFECT bonus
+        val clockA = FakeAudioClockController(mapOf("/tmp/slant.flac" to 3.0f))
+        val engineA = GameEngine(
+            track = slantTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clockA,
+        )
+        tapStartTile(engineA, pointerId = 1L)
+
+        var holdTileA: Tile? = null
+        for (tick in 0 until 240) {
+            engineA.update(0.016f)
+            val candidate = engineA.tiles.firstOrNull { !it.isStartTile && it.isLong && it.state == TileState.ACTIVE && it.bottomY >= 0.72f }
+            if (candidate != null) {
+                holdTileA = candidate
+                val tapY = (candidate.bottomY - 0.03f).coerceIn(candidate.topY, candidate.bottomY)
+                engineA.onPointerDown(2L, candidate.centerXAtY(tapY), tapY)
+            }
+            val holding = holdTileA
+            if (holding != null) {
+                if (holding.state == TileState.HOLDING) {
+                    engineA.onPointerMove(2L, holding.centerXAtProgress(holding.holdProgress), GameEngine.HIT_ZONE_Y)
+                } else if (holding.state == TileState.HIT) {
+                    break
+                }
+            }
+        }
+
+        val completedHold = holdTileA!!
+        assertEquals(TileState.HIT, completedHold.state)
+        assertTrue("Expected slanted hold to reach completion, got ${completedHold.holdProgress}", completedHold.holdProgress >= 0.94f)
+        assertTrue(
+            "Expected PERFECT bonus label on slanted hold completion",
+            engineA.floatingLabels.any { it.text.startsWith("PERFECT") },
+        )
+        assertEquals(GamePhase.PLAYING, engineA.phase)
+
+        // Case B: stationary finger stays on lane 0 -> breaks hold early without full bonus
+        val clockB = FakeAudioClockController(mapOf("/tmp/slant.flac" to 3.0f))
+        val engineB = GameEngine(
+            track = slantTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clockB,
+        )
+        tapStartTile(engineB, pointerId = 1L)
+
+        var holdTileB: Tile? = null
+        var brokeEarly = false
+        for (tick in 0 until 240) {
+            engineB.update(0.016f)
+            if (holdTileB == null) {
+                val candidate = engineB.tiles.firstOrNull { !it.isStartTile && it.isLong && it.state == TileState.ACTIVE && it.bottomY >= 0.72f }
+                if (candidate != null) {
+                    holdTileB = candidate
+                    val tapY = (candidate.bottomY - 0.03f).coerceIn(candidate.topY, candidate.bottomY)
+                    engineB.onPointerDown(2L, (0 + 0.5f) / GameEngine.LANE_COUNT, tapY)
+                }
+            } else if (holdTileB.state == TileState.HIT) {
+                brokeEarly = true
+                break
+            }
+        }
+
+        val brokenHold = holdTileB!!
+        assertTrue("Expected stationary finger to break slanted hold early", brokeEarly)
+        assertTrue(
+            "Broken hold progress ${brokenHold.holdProgress} should be < 0.85f",
+            brokenHold.holdProgress < 0.85f,
+        )
+        assertTrue(
+            "Early break must not award PERFECT completion label",
+            engineB.floatingLabels.none { it.text.startsWith("PERFECT") },
+        )
+    }
+
+    @Test
+    fun multiTouchAllowsIndependentOppositeTapsDuringActiveLongHold() {
+        val multiTrack = Track(
+            id = "multitouch_test",
+            title = "MultiTouch",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.64f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/multi.flac",
+            durationSec = 3.0f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.40f, durationSec = 1.10f, lane = 3),
+                TimedBeatNote(timeSec = 0.75f, durationSec = 0f, lane = 0, isAccompaniment = true),
+                TimedBeatNote(timeSec = 1.10f, durationSec = 0f, lane = 1, isAccompaniment = true),
+            ),
+        )
+
+        val clock = FakeAudioClockController(mapOf("/tmp/multi.flac" to 3.0f))
+        val engine = GameEngine(
+            track = multiTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+        )
+        tapStartTile(engine, pointerId = 10L)
+
+        var holdStarted = false
+        var tappedAccCount = 0
+        var holdTile: Tile? = null
+        val tappedIds = HashSet<Long>()
+
+        for (tick in 0 until 240) {
+            engine.update(0.016f)
+            if (!holdStarted) {
+                val longCandidate = engine.tiles.firstOrNull { !it.isStartTile && it.isLong && it.state == TileState.ACTIVE && it.bottomY >= 0.74f }
+                if (longCandidate != null) {
+                    holdTile = longCandidate
+                    holdStarted = true
+                    val tapY = (longCandidate.bottomY - 0.03f).coerceIn(longCandidate.topY, longCandidate.bottomY)
+                    engine.onPointerDown(1L, (3 + 0.5f) / GameEngine.LANE_COUNT, tapY)
+                    assertEquals(TileState.HOLDING, longCandidate.state)
+                }
+            }
+
+            val accCandidates = engine.tiles.filter {
+                !it.isStartTile && !it.isLong && !it.countsTowardProgress &&
+                    it.state == TileState.ACTIVE && it.bottomY >= 0.72f && it.id !in tappedIds
+            }
+            for (acc in accCandidates) {
+                assertEquals(
+                    "Active hold on lane 3 must remain HOLDING during accompaniment tap",
+                    TileState.HOLDING,
+                    holdTile?.state,
+                )
+                val ptr = 2L + tappedAccCount
+                engine.onPointerDown(ptr, (acc.lane + 0.5f) / GameEngine.LANE_COUNT, (acc.topY + acc.bottomY) * 0.5f)
+                engine.onPointerUp(ptr)
+                assertEquals(TileState.HIT, acc.state)
+                assertEquals(TileState.HOLDING, holdTile?.state)
+                tappedIds.add(acc.id)
+                tappedAccCount++
+            }
+            if (tappedAccCount == 2 && holdTile?.state == TileState.HIT) break
+        }
+
+        assertEquals(2, tappedAccCount)
+        assertEquals(TileState.HIT, holdTile?.state)
+        assertTrue((holdTile?.holdProgress ?: 0f) >= 0.94f)
+        assertTrue(engine.totalHits >= 3)
+        assertTrue("melodyProgress=${engine.melodyProgress} must remain <= 1f", engine.melodyProgress <= 1.0f)
+        assertEquals(GamePhase.PLAYING, engine.phase)
+    }
+
+    @Test
+    fun playlistPlaysCustomTracksSequentiallyAndCompletesCleanly() {
+        fun makePlTrack(id: String, path: String) = Track(
+            id = id,
+            title = "Track $id",
+            composer = "Artist",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.64f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = path,
+            durationSec = 1.20f,
+            timedNotes = listOf(TimedBeatNote(timeSec = 0.35f, durationSec = 0f, lane = 1)),
+        )
+
+        val t1 = makePlTrack("t1", "/tmp/p1.flac")
+        val t2 = makePlTrack("t2", "/tmp/p2.flac")
+        val t3 = makePlTrack("t3", "/tmp/p3.flac")
+
+        val clock = FakeAudioClockController(
+            mapOf("/tmp/p1.flac" to 1.20f, "/tmp/p2.flac" to 1.20f, "/tmp/p3.flac" to 1.20f)
+        )
+        val completedOrder = mutableListOf<String>()
+        var gameFinishedCalled = false
+
+        val engine = GameEngine(
+            track = t1,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+            launchConfig = GameLaunchConfig(
+                tracks = listOf(t1, t2, t3),
+                playlistId = "pl_1",
+                playlistName = "Test PL",
+            ),
+            onGameFinished = { _, _, _ ->
+                gameFinishedCalled = true
+                true
+            },
+            onTrackCompleted = { completedOrder.add(it) },
+        )
+
+        assertTrue(engine.isPlaylistMode)
+        assertEquals(3, engine.playlistTotal)
+        tapStartTile(engine, pointerId = 1L)
+
+        val visitedTrackIds = linkedSetOf(engine.track.id)
+        var nextPtr = 2L
+        for (tick in 0 until 1000) {
+            if (engine.phase == GamePhase.GAME_OVER) break
+            engine.update(0.016f)
+            visitedTrackIds.add(engine.track.id)
+
+            val activeReady = engine.tiles.filter {
+                !it.isStartTile && it.state == TileState.ACTIVE && it.bottomY >= 0.72f
+            }
+            for (tile in activeReady) {
+                engine.onPointerDown(nextPtr, (tile.lane + 0.5f) / GameEngine.LANE_COUNT, (tile.topY + tile.bottomY) * 0.5f)
+                engine.onPointerUp(nextPtr)
+                nextPtr++
+            }
+        }
+
+        assertEquals(listOf("t1", "t2", "t3"), visitedTrackIds.toList())
+        assertEquals(listOf("t1", "t2", "t3"), completedOrder)
+        assertTrue(engine.isPlaylistCompleted)
+        assertEquals(GamePhase.GAME_OVER, engine.phase)
+        assertNull(engine.gameOverReason)
+        assertEquals(0f, engine.screenShake, 0.0001f)
+        assertTrue(gameFinishedCalled)
+        assertTrue("Expected standby audio swaps across playlist tracks", clock.activateStandbyCount >= 2)
+    }
+
+    @Test
+    fun startMultiplierAndIntraTrackAccelerationApplyToBothSynthAndCustomAudio() {
+        // 1. Custom audio intra-track monotonic ramp + immediate lap-1 completion callback
+        val audioTrack = Track(
+            id = "speed_audio",
+            title = "Speed Audio",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.60f,
+            speedStepPerLap = 0.12f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/speed.flac",
+            durationSec = 4.0f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.50f, lane = 0),
+                TimedBeatNote(timeSec = 1.50f, lane = 1),
+                TimedBeatNote(timeSec = 2.50f, lane = 2),
+                TimedBeatNote(timeSec = 3.50f, lane = 3),
+            ),
+        )
+        val clock = FakeAudioClockController(mapOf("/tmp/speed.flac" to 4.0f))
+        val audioCompleted = mutableListOf<String>()
+        val audioEngine = GameEngine(
+            track = audioTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+            launchConfig = GameLaunchConfig(tracks = listOf(audioTrack), startSpeedMultiplier = 1.3f),
+            onTrackCompleted = { audioCompleted.add(it) },
+        )
+
+        assertEquals(0.74f * 1.3f, audioEngine.currentSpeed, 0.001f)
+        assertEquals(1.3f, audioEngine.speedRatio, 0.001f)
+        tapStartTile(audioEngine, pointerId = 1L)
+
+        var speedAt25 = -1f
+        var speedAt50 = -1f
+        var speedAt75 = -1f
+        var nextPtr = 2L
+
+        for (tick in 0 until 450) {
+            if (audioEngine.lap >= 2) break
+            audioEngine.update(0.016f)
+            val p = audioEngine.melodyProgress
+            if (speedAt25 < 0f && p >= 0.25f) speedAt25 = audioEngine.currentSpeed
+            if (speedAt50 < 0f && p >= 0.50f) speedAt50 = audioEngine.currentSpeed
+            if (speedAt75 < 0f && p >= 0.75f) speedAt75 = audioEngine.currentSpeed
+
+            val due = audioEngine.tiles.filter { !it.isStartTile && it.state == TileState.ACTIVE && it.bottomY >= 0.72f }
+            for (t in due) {
+                audioEngine.onPointerDown(nextPtr, (t.lane + 0.5f) / GameEngine.LANE_COUNT, (t.topY + t.bottomY) * 0.5f)
+                audioEngine.onPointerUp(nextPtr++)
+            }
+        }
+
+        assertEquals(1.3f, clock.startedSpeed, 0.001f)
+        assertTrue("Expected samples at 25/50/75% progress", speedAt25 > 0f && speedAt50 > 0f && speedAt75 > 0f)
+        assertTrue("Audio speed must strictly increase during lap 1: $speedAt25 < $speedAt50 < $speedAt75",
+            speedAt25 > 0.74f * 1.3f && speedAt50 > speedAt25 && speedAt75 > speedAt50)
+        assertEquals(listOf("speed_audio"), audioCompleted)
+        assertEquals(GamePhase.PLAYING, audioEngine.phase)
+
+        // 2. Built-in synth intra-track monotonic ramp + immediate lap-1 completion callback
+        val synthTrack = Track(
+            id = "speed_synth",
+            title = "Speed Synth",
+            composer = "Test",
+            difficulty = Difficulty.EASY,
+            baseSpeed = 0.56f,
+            maxSpeed = 1.42f,
+            speedStepPerLap = 0.14f,
+            notes = List(20) { MelodyNote(60 + (it % 8), 1.0f) },
+        )
+        val synthCompleted = mutableListOf<String>()
+        val synthEngine = GameEngine(
+            track = synthTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            launchConfig = GameLaunchConfig(tracks = listOf(synthTrack), startSpeedMultiplier = 1.3f),
+            onTrackCompleted = { synthCompleted.add(it) },
+        )
+
+        assertEquals(0.56f * 1.3f, synthEngine.currentSpeed, 0.001f)
+        val speeds = mutableListOf<Float>()
+        var hitCount = 0
+        for (tick in 0 until 800) {
+            if (hitCount >= 20) break
+            val lowest = synthEngine.tiles
+                .filter { it.state == TileState.ACTIVE && it.bottomY >= 0.55f }
+                .maxByOrNull { it.bottomY }
+            if (lowest != null) {
+                synthEngine.onPointerDown(
+                    hitCount + 1L,
+                    (lowest.lane + 0.5f) / GameEngine.LANE_COUNT,
+                    (lowest.topY + lowest.bottomY) * 0.5f,
+                )
+                synthEngine.onPointerUp(hitCount + 1L)
+                if (hitCount in listOf(0, 4, 9, 14)) {
+                    speeds.add(synthEngine.currentSpeed)
+                }
+                hitCount++
+            }
+            synthEngine.update(0.016f)
+        }
+        assertEquals(20, hitCount)
+
+        assertEquals(4, speeds.size)
+        for (i in 0 until speeds.lastIndex) {
+            assertTrue("Synth speed must increase strictly within lap 1: $speeds", speeds[i + 1] > speeds[i])
+        }
+        assertEquals(listOf("speed_synth"), synthCompleted)
+        assertEquals(GamePhase.PLAYING, synthEngine.phase)
+        assertTrue(synthEngine.isEndlessMode)
+    }
+
+    @Test
+    fun customTrackLoopEnforcesPauseAndSmoothTopEntryWithNegativeOffset() {
+        val loopTrack = Track(
+            id = "loop_test",
+            title = "Loop Track",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.50f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/loop.flac",
+            durationSec = 1.60f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.25f, lane = 1),
+                TimedBeatNote(timeSec = 1.00f, lane = 2),
+            ),
+        )
+
+        val clock = FakeAudioClockController(mapOf("/tmp/loop.flac" to 1.60f))
+        val engine = GameEngine(
+            track = loopTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioOffsetMs = -150,
+            audioPlayer = clock,
+        )
+        assertEquals(1, clock.prepareCount)
+        tapStartTile(engine, pointerId = 1L)
+
+        var nextPtr = 2L
+        var enteredLoopPause = false
+        for (tick in 0 until 350) {
+            engine.update(0.016f)
+            val due = engine.tiles.filter { !it.isStartTile && it.state == TileState.ACTIVE && it.bottomY >= 0.72f }
+            for (t in due) {
+                engine.onPointerDown(nextPtr, (t.lane + 0.5f) / GameEngine.LANE_COUNT, (t.topY + t.bottomY) * 0.5f)
+                engine.onPointerUp(nextPtr++)
+            }
+            if (engine.lap == 2 && engine.loopTransitionRemainingSec > 0f) {
+                enteredLoopPause = true
+                break
+            }
+        }
+
+        assertTrue("Expected custom track to enter loop transition pause", enteredLoopPause)
+        assertTrue("Loop pause must be noticeable (>= 1.0s)", engine.loopTransitionRemainingSec >= 1.0f)
+        assertTrue("Standby player must have been requested asynchronously", clock.standbyPreparedPaths.contains("/tmp/loop.flac"))
+        assertEquals("Synchronous prepare() must NOT be called for loop", 1, clock.prepareCount)
+
+        // During pause (~0.80s), zero new loop tiles may pop in
+        repeat(50) {
+            engine.update(0.016f)
+            assertTrue("Loop pause still active", engine.loopTransitionRemainingSec > 0f)
+            assertTrue("No active tiles may spawn during pause", engine.tiles.none { it.state == TileState.ACTIVE })
+        }
+
+        // Advance until transition pause ends and loop 2 spawns its lead-in tiles
+        while (engine.loopTransitionRemainingSec > 0f) {
+            engine.update(0.016f)
+        }
+
+        val loop2Tiles = engine.tiles.filter { !it.isStartTile && it.state == TileState.ACTIVE }
+        assertTrue("Loop 2 beat tiles should spawn into lead-in", loop2Tiles.isNotEmpty())
+        assertTrue(
+            "All loop 2 tiles must enter above top edge (bottomY <= 0f) even with -150ms offset, got ${loop2Tiles.map { it.bottomY }}",
+            loop2Tiles.all { it.bottomY <= 0.001f },
+        )
+
+        // Verify tiles glide downward smoothly and activateStandbyAndStart is used when audioClock reaches 0
+        var prevBottomY = loop2Tiles.first().bottomY
+        for (tick in 0 until 150) {
+            engine.update(0.016f)
+            val tracked = engine.tiles.firstOrNull { !it.isStartTile && it.beatTimeSec == 0.25f && it.state == TileState.ACTIVE }
+            if (tracked != null) {
+                assertTrue("Tile must glide downward smoothly without jumping upward", tracked.bottomY >= prevBottomY - 0.0001f)
+                prevBottomY = tracked.bottomY
+            }
+            if (clock.activateStandbyCount > 0) break
+        }
+
+        assertEquals("activateStandbyAndStart must be called for loop 2", 1, clock.activateStandbyCount)
+        assertEquals("No synchronous prepare() on loop", 1, clock.prepareCount)
+    }
+
+    @Test
+    fun trailingTileAdvancesAndLoopsWhenAudioCompletesWithPositiveBluetoothOffset() {
+        val btTrack = Track(
+            id = "bt_offset_test",
+            title = "BT Offset",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.50f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/bt_offset.flac",
+            durationSec = 1.00f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.30f, lane = 0),
+                TimedBeatNote(timeSec = 0.98f, lane = 2),
+            ),
+        )
+
+        val clock = FakeAudioClockController(mapOf("/tmp/bt_offset.flac" to 1.00f))
+        val engine = GameEngine(
+            track = btTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioOffsetMs = 135,
+            audioPlayer = clock,
+        )
+        tapStartTile(engine, pointerId = 1L)
+
+        var firstTapped = false
+        var trailingTapped = false
+        var sawBottomYAfterAudioComplete = false
+        var lastTrailingBottomYAfterComplete = Float.NEGATIVE_INFINITY
+        var enteredLoopPause = false
+
+        for (tick in 0 until 400) {
+            engine.update(0.016f)
+
+            if (!firstTapped) {
+                val first = engine.tiles.firstOrNull { !it.isStartTile && it.beatTimeSec == 0.30f && it.state == TileState.ACTIVE && it.bottomY >= 0.72f }
+                if (first != null) {
+                    engine.onPointerDown(2L, (first.lane + 0.5f) / GameEngine.LANE_COUNT, (first.topY + first.bottomY) * 0.5f)
+                    engine.onPointerUp(2L)
+                    firstTapped = true
+                }
+            }
+
+            val trailing = engine.tiles.firstOrNull { !it.isStartTile && it.beatTimeSec == 0.98f && it.state == TileState.ACTIVE }
+            if (clock.hasCompleted && trailing != null && !trailingTapped) {
+                if (lastTrailingBottomYAfterComplete > Float.NEGATIVE_INFINITY && trailing.bottomY > lastTrailingBottomYAfterComplete + 0.0001f) {
+                    sawBottomYAfterAudioComplete = true
+                }
+                lastTrailingBottomYAfterComplete = trailing.bottomY
+
+                if (trailing.bottomY >= GameEngine.HIT_ZONE_Y - 0.02f) {
+                    engine.onPointerDown(3L, (trailing.lane + 0.5f) / GameEngine.LANE_COUNT, (trailing.topY + trailing.bottomY) * 0.5f)
+                    engine.onPointerUp(3L)
+                    assertEquals(TileState.HIT, trailing.state)
+                    trailingTapped = true
+                }
+            }
+
+            if (engine.lap == 2 && engine.loopTransitionRemainingSec > 0f) {
+                enteredLoopPause = true
+                break
+            }
+        }
+
+        assertTrue("First beat tile must be hit", firstTapped)
+        assertTrue("FakeAudioClockController must reach hasCompleted", clock.hasCompleted)
+        assertTrue("Trailing tile must keep falling after clock freezes at hasCompleted", sawBottomYAfterAudioComplete)
+        assertTrue("Trailing tile must reach HIT_ZONE_Y and be hit cleanly", trailingTapped)
+        assertTrue("Loop transition must trigger without hanging", enteredLoopPause)
+        assertEquals(GamePhase.PLAYING, engine.phase)
     }
 }

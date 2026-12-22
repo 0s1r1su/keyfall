@@ -5,11 +5,14 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import com.keyfall.app.game.ChartGenerator
 import com.keyfall.app.game.Difficulty
+import com.keyfall.app.game.HoldNode
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -17,8 +20,13 @@ data class TimedBeatNote(
     val timeSec: Float,
     val durationSec: Float = 0f, // >= 0.38f renders as a hold (long) tile
     val lane: Int = 0,
+    val holdPath: List<HoldNode> = emptyList(),
+    val isChord: Boolean = false,
+    val chordLane: Int = -1,
+    val isAccompaniment: Boolean = false,
 ) {
     val isLong: Boolean get() = durationSec >= 0.38f
+    val hasSlant: Boolean get() = holdPath.size >= 2 && holdPath.any { it.lane != holdPath.first().lane }
 }
 
 data class AnalyzedBeatmap(
@@ -32,12 +40,15 @@ data class AnalyzedBeatmap(
  * - Direct PCM (`audio/raw`) output from MediaExtractor (used by Android for FLAC & WAV!)
  * - Encoded formats via MediaCodec (MP3, AAC/M4A, OGG/Vorbis, Opus, compressed FLAC)
  * - 8-bit, 16-bit, 24-bit packed, 32-bit int, and 32-bit float PCM.
+ * - 3-band energy separation (bass < 220 Hz, mid 220..2200 Hz, high > 2200 Hz).
  */
 object AudioBeatAnalyzer {
 
     private const val FRAME_MS = 20 // 50 frames per second
     private const val MAX_ANALYZE_SEC = 420f
     private const val MIN_FIRST_NOTE_SEC = 0.22f
+    private const val BASS_CUTOFF_HZ = 220.0
+    private const val MID_CUTOFF_HZ = 2200.0
 
     fun analyze(
         audioFile: File,
@@ -90,11 +101,13 @@ object AudioBeatAnalyzer {
             val actualDurationSec = (accumulator.totalDecodedSamples.toFloat() / accumulator.sampleRate)
                 .coerceAtLeast(if (durationUs > 0) durationUs / 1_000_000f else 1f)
 
-            val notes = extractNotes(
+            val notes = extractNotesFromBandEnergies(
                 bass = accumulator.bassEnergies,
                 mid = accumulator.midEnergies,
+                high = accumulator.highEnergies,
                 difficulty = difficulty,
                 durationSec = actualDurationSec,
+                frameMs = FRAME_MS,
             )
 
             onProgress(1.0f)
@@ -111,20 +124,24 @@ object AudioBeatAnalyzer {
     ) {
         val bassEnergies = ArrayList<Float>(10_000)
         val midEnergies = ArrayList<Float>(10_000)
+        val highEnergies = ArrayList<Float>(10_000)
 
         var samplesPerFrame: Int = (sampleRate * FRAME_MS / 1000).coerceAtLeast(128)
         var maxSamples: Long = (MAX_ANALYZE_SEC * sampleRate).toLong()
         var totalDecodedSamples: Long = 0L
 
-        private var lpAlpha: Float = computeLpAlpha(sampleRate)
-        private var lpState: Float = 0f
+        private var lpBassAlpha: Float = computeLpAlpha(sampleRate, BASS_CUTOFF_HZ)
+        private var lpMidAlpha: Float = computeLpAlpha(sampleRate, MID_CUTOFF_HZ)
+        private var lpBassState: Float = 0f
+        private var lpMidState: Float = 0f
         private var frameCount: Int = 0
         private var bassSqSum: Double = 0.0
         private var midSqSum: Double = 0.0
+        private var highSqSum: Double = 0.0
 
-        private fun computeLpAlpha(sr: Int): Float {
-            val dt = 1.0 / sr
-            val rc = 1.0 / (2.0 * PI * 220.0)
+        private fun computeLpAlpha(sr: Int, cutoffHz: Double): Float {
+            val dt = 1.0 / sr.coerceAtLeast(1)
+            val rc = 1.0 / (2.0 * PI * cutoffHz)
             return (dt / (rc + dt)).toFloat()
         }
 
@@ -132,7 +149,8 @@ object AudioBeatAnalyzer {
             if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                 samplesPerFrame = (sampleRate * FRAME_MS / 1000).coerceAtLeast(128)
-                lpAlpha = computeLpAlpha(sampleRate)
+                lpBassAlpha = computeLpAlpha(sampleRate, BASS_CUTOFF_HZ)
+                lpMidAlpha = computeLpAlpha(sampleRate, MID_CUTOFF_HZ)
                 maxSamples = (MAX_ANALYZE_SEC * sampleRate).toLong()
             }
             if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
@@ -158,20 +176,25 @@ object AudioBeatAnalyzer {
                 mono /= channels
                 byteOffset += bytesPerFrame
 
-                lpState += lpAlpha * (mono - lpState)
-                val bass = lpState
-                val mid = mono - lpState
+                lpBassState += lpBassAlpha * (mono - lpBassState)
+                lpMidState += lpMidAlpha * (mono - lpMidState)
+                val bass = lpBassState
+                val mid = lpMidState - lpBassState
+                val high = mono - lpMidState
 
                 bassSqSum += (bass * bass).toDouble()
                 midSqSum += (mid * mid).toDouble()
+                highSqSum += (high * high).toDouble()
                 frameCount++
                 totalDecodedSamples++
 
                 if (frameCount >= samplesPerFrame) {
                     bassEnergies.add(sqrt(bassSqSum / frameCount).toFloat())
                     midEnergies.add(sqrt(midSqSum / frameCount).toFloat())
+                    highEnergies.add(sqrt(highSqSum / frameCount).toFloat())
                     bassSqSum = 0.0
                     midSqSum = 0.0
+                    highSqSum = 0.0
                     frameCount = 0
                 }
             }
@@ -315,48 +338,59 @@ object AudioBeatAnalyzer {
         }
     }
 
-    private fun extractNotes(
+    /**
+     * Pure-Kotlin beatmap extraction seam from 3-band per-frame RMS energies.
+     * Can be unit-tested on JVM without Android MediaExtractor/MediaCodec.
+     */
+    fun extractNotesFromBandEnergies(
         bass: List<Float>,
         mid: List<Float>,
+        high: List<Float>,
         difficulty: Difficulty,
         durationSec: Float,
+        frameMs: Int = FRAME_MS,
+        baseSpeed: Float = ChartGenerator.defaultAudioBaseSpeed(difficulty),
     ): List<TimedBeatNote> {
-        val n = bass.size
+        val n = minOf(bass.size, mid.size, high.size)
         if (n < 10) return emptyList()
 
-        val flux = FloatArray(n)
+        val safeFrameMs = frameMs.coerceAtLeast(1)
+        val frameSec = safeFrameMs / 1000f
+
         var maxEnergy = 0.0001f
         for (i in 0 until n) {
-            val e = bass[i] + mid[i]
+            val e = bass[i] + mid[i] + high[i]
             if (e > maxEnergy) maxEnergy = e
         }
 
+        val flux = FloatArray(n)
         for (i in 1 until n) {
             val dBass = max(0f, bass[i] - bass[i - 1])
             val dMid = max(0f, mid[i] - mid[i - 1])
-            flux[i] = (dBass * 1.45f + dMid * 1.0f) / maxEnergy
+            val dHigh = max(0f, high[i] - high[i - 1])
+            flux[i] = (dBass * 1.30f + dMid * 1.05f + dHigh * 0.90f) / maxEnergy
         }
 
-        val halfWin = 25
+        val halfWin = (500 / safeFrameMs).coerceAtLeast(10)
         val sensitivity = when (difficulty) {
-            Difficulty.EASY -> 1.62f
-            Difficulty.MEDIUM -> 1.34f
-            Difficulty.HARD -> 1.14f
-            Difficulty.ENDLESS -> 1.32f
+            Difficulty.EASY -> 1.48f
+            Difficulty.MEDIUM -> 1.22f
+            Difficulty.HARD -> 1.05f
+            Difficulty.ENDLESS -> 1.20f
         }
         val minGapFrames = when (difficulty) {
-            Difficulty.EASY -> 18     // ~360 ms
-            Difficulty.MEDIUM -> 12   // ~240 ms
-            Difficulty.HARD -> 8      // ~160 ms
-            Difficulty.ENDLESS -> 12
+            Difficulty.EASY -> 16     // ~320 ms
+            Difficulty.MEDIUM -> 10   // ~200 ms
+            Difficulty.HARD -> 7      // ~140 ms
+            Difficulty.ENDLESS -> 10  // ~200 ms
         }
-        val noiseFloor = 0.036f
-        val startFrame = (MIN_FIRST_NOTE_SEC * 1000f / FRAME_MS).toInt().coerceAtLeast(2)
+        val noiseFloor = 0.030f
+        val startFrame = (MIN_FIRST_NOTE_SEC * 1000f / safeFrameMs).toInt().coerceAtLeast(2)
 
         val prefixSum = FloatArray(n + 1)
         for (i in 0 until n) prefixSum[i + 1] = prefixSum[i] + flux[i]
 
-        val rawPeaks = ArrayList<Int>(n / 12)
+        val rawPeaks = ArrayList<Int>(n / 10)
         var lastPeak = -minGapFrames
 
         for (i in startFrame until n - 2) {
@@ -375,74 +409,154 @@ object AudioBeatAnalyzer {
             }
         }
 
+        // Quiet/ambient fallback grid so low-dynamic audio still yields playable notes
         if (rawPeaks.size < 8 && durationSec > 3f) {
             val stepFrames = (minGapFrames * 2).coerceAtLeast(18)
             var f = startFrame
             while (f < n - 10) {
-                if ((bass[f] + mid[f]) / maxEnergy > 0.08f) {
+                val totalE = bass[f] + mid[f] + high[f]
+                if (totalE / maxEnergy > 0.08f && rawPeaks.none { abs(it - f) < minGapFrames }) {
                     rawPeaks.add(f)
                 }
                 f += stepFrames
             }
+            rawPeaks.sort()
         }
 
-        val result = ArrayList<TimedBeatNote>(rawPeaks.size)
-        var lastLane = -1
+        if (rawPeaks.isEmpty()) return emptyList()
 
+        // Adaptive quantile lane mapping based on spectral brightness
+        val brightness = FloatArray(rawPeaks.size)
         for (pIdx in rawPeaks.indices) {
             val frame = rawPeaks[pIdx]
-            val timeSec = frame * (FRAME_MS / 1000f)
-            val nextTimeSec = if (pIdx + 1 < rawPeaks.size) {
-                rawPeaks[pIdx + 1] * (FRAME_MS / 1000f)
-            } else {
-                durationSec
-            }
-            val gapToNext = nextTimeSec - timeSec
+            val totalE = bass[frame] + mid[frame] + high[frame] + 0.0001f
+            brightness[pIdx] = (mid[frame] + high[frame]) / totalE
+        }
+        val sortedBright = brightness.sortedArray()
+        val q25 = sortedBright[(sortedBright.size * 0.25f).toInt().coerceIn(0, sortedBright.lastIndex)]
+        val q50 = sortedBright[(sortedBright.size * 0.50f).toInt().coerceIn(0, sortedBright.lastIndex)]
+        val q75 = sortedBright[(sortedBright.size * 0.75f).toInt().coerceIn(0, sortedBright.lastIndex)]
+        val hasBrightSpread = (q75 - q25) >= 0.008f
 
-            var holdDuration = 0f
-            if (gapToNext >= 0.65f) {
-                val onsetEnergy = (bass[frame] + mid[frame]).coerceAtLeast(0.001f)
-                var sustainedFrames = 0
-                val maxCheck = ((gapToNext - 0.18f) / (FRAME_MS / 1000f)).toInt().coerceAtMost(50)
-                for (k in 1..maxCheck) {
-                    if (frame + k >= n) break
-                    val e = bass[frame + k] + mid[frame + k]
-                    if (e >= onsetEnergy * 0.42f) {
-                        sustainedFrames++
+        val preferredLanes = IntArray(rawPeaks.size) { pIdx ->
+            if (!hasBrightSpread) {
+                pIdx % 4
+            } else {
+                val b = brightness[pIdx]
+                when {
+                    b <= q25 -> 0
+                    b <= q50 -> 1
+                    b <= q75 -> 2
+                    else -> 3
+                }
+            }
+        }
+
+        val rawNotes = ArrayList<TimedBeatNote>(rawPeaks.size)
+        val absorbed = BooleanArray(rawPeaks.size)
+        val maxHoldCheckFrames = (1.40f / frameSec).toInt().coerceAtLeast(20)
+        val minInnerTapGapSec = maxOf(0.24f, minGapFrames * frameSec)
+
+        for (pIdx in rawPeaks.indices) {
+            if (absorbed[pIdx]) continue
+
+            val frame = rawPeaks[pIdx]
+            val timeSec = frame * frameSec
+            val onsetEnergy = (bass[frame] + mid[frame] + high[frame]).coerceAtLeast(0.001f)
+
+            var sustainedFrames = 0
+            for (k in 1..maxHoldCheckFrames) {
+                if (frame + k >= n) break
+                val e = bass[frame + k] + mid[frame + k] + high[frame + k]
+                if (e >= onsetEnergy * 0.36f) {
+                    sustainedFrames++
+                } else {
+                    break
+                }
+            }
+
+            var candidateHoldEnd = (timeSec + sustainedFrames * frameSec)
+                .coerceAtMost(durationSec - 0.12f)
+            var holdDuration = candidateHoldEnd - timeSec
+
+            if (holdDuration >= 0.40f) {
+                val innerAccIndices = ArrayList<Int>(3)
+                var lastAccTime = timeSec
+
+                for (qIdx in (pIdx + 1) until rawPeaks.size) {
+                    val qFrame = rawPeaks[qIdx]
+                    val qTime = qFrame * frameSec
+                    if (qTime >= candidateHoldEnd) break
+
+                    if (qTime - timeSec < 0.26f) {
+                        candidateHoldEnd = minOf(candidateHoldEnd, qTime - 0.18f)
+                        break
+                    }
+
+                    val qTotal = bass[qFrame] + mid[qFrame] + high[qFrame] + 0.0001f
+                    val qBright = (mid[qFrame] + high[qFrame]) / qTotal
+                    val isCrispAccompaniment = qBright >= 0.25f &&
+                        innerAccIndices.size < 3 &&
+                        (qTime - lastAccTime) >= minInnerTapGapSec &&
+                        qTime <= candidateHoldEnd - 0.18f
+
+                    if (isCrispAccompaniment) {
+                        innerAccIndices.add(qIdx)
+                        lastAccTime = qTime
                     } else {
+                        candidateHoldEnd = minOf(candidateHoldEnd, qTime - 0.18f)
                         break
                     }
                 }
-                val dur = sustainedFrames * (FRAME_MS / 1000f)
-                if (dur >= 0.40f) {
-                    holdDuration = dur.coerceAtMost(1.0f)
+
+                holdDuration = (candidateHoldEnd - timeSec).coerceAtMost(0.90f)
+                val clampedHoldEnd = timeSec + holdDuration
+                // Filter out any absorbed taps that ended up outside the clamped hold window
+                val validAcc = innerAccIndices.filter { rawPeaks[it] * frameSec <= clampedHoldEnd - 0.16f }
+
+                if (holdDuration >= 0.40f) {
+                    rawNotes.add(
+                        TimedBeatNote(
+                            timeSec = timeSec,
+                            durationSec = holdDuration,
+                            lane = preferredLanes[pIdx],
+                        )
+                    )
+                    for (qIdx in validAcc) {
+                        absorbed[qIdx] = true
+                        rawNotes.add(
+                            TimedBeatNote(
+                                timeSec = rawPeaks[qIdx] * frameSec,
+                                durationSec = 0f,
+                                lane = preferredLanes[qIdx],
+                                isAccompaniment = true,
+                            )
+                        )
+                    }
+                } else {
+                    rawNotes.add(
+                        TimedBeatNote(
+                            timeSec = timeSec,
+                            durationSec = 0f,
+                            lane = preferredLanes[pIdx],
+                        )
+                    )
                 }
-            }
-
-            val bassRatio = bass[frame] / (bass[frame] + mid[frame] + 0.0001f)
-            val preferredLane = when {
-                bassRatio > 0.62f -> 0
-                bassRatio > 0.48f -> 1
-                bassRatio > 0.34f -> 2
-                else -> 3
-            }
-            val lane = if (preferredLane != lastLane) {
-                preferredLane
             } else {
-                val shift = if ((frame + pIdx) % 2 == 0) 1 else 3
-                (preferredLane + shift) % 4
-            }
-            lastLane = lane
-
-            result.add(
-                TimedBeatNote(
-                    timeSec = timeSec,
-                    durationSec = holdDuration,
-                    lane = lane,
+                rawNotes.add(
+                    TimedBeatNote(
+                        timeSec = timeSec,
+                        durationSec = 0f,
+                        lane = preferredLanes[pIdx],
+                    )
                 )
-            )
+            }
         }
 
-        return result
+        return ChartGenerator.rebalanceAndEnrichTimedNotes(
+            notes = rawNotes,
+            difficulty = difficulty,
+            baseSpeed = baseSpeed,
+        )
     }
 }

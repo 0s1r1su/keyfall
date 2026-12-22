@@ -1,5 +1,7 @@
 package com.keyfall.app
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -20,10 +22,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
 import com.keyfall.app.audio.MelodyPreviewPlayer
 import com.keyfall.app.audio.PianoSynth
+import com.keyfall.app.data.CompletionAndSpeedPolicy
+import com.keyfall.app.data.AppUpdateInfo
 import com.keyfall.app.data.CustomTrackRepository
+import com.keyfall.app.data.PlaylistRepository
 import com.keyfall.app.data.ScoreRepository
+import com.keyfall.app.data.UpdateChecker
 import com.keyfall.app.game.Difficulty
-import com.keyfall.app.game.Track
+import com.keyfall.app.game.GameLaunchConfig
 import com.keyfall.app.game.TrackLibrary
 import com.keyfall.app.ui.game.GameScreen
 import com.keyfall.app.ui.home.HomeScreen
@@ -40,16 +46,18 @@ class MainActivity : ComponentActivity() {
     private val previewPlayer = MelodyPreviewPlayer(synth)
     private lateinit var scoreRepo: ScoreRepository
     private lateinit var customTrackRepo: CustomTrackRepository
+    private lateinit var playlistRepo: PlaylistRepository
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         scoreRepo = ScoreRepository(applicationContext)
         customTrackRepo = CustomTrackRepository(applicationContext)
+        playlistRepo = PlaylistRepository(applicationContext)
         synth.isMuted = !scoreRepo.isSoundEnabled()
 
         setContent {
             val scope = rememberCoroutineScope()
-            var selectedTrack by remember { mutableStateOf<Track?>(null) }
+            var activeLaunchConfig by remember { mutableStateOf<GameLaunchConfig?>(null) }
             var soundEnabled by remember { mutableStateOf(scoreRepo.isSoundEnabled()) }
             var hapticsEnabled by remember { mutableStateOf(scoreRepo.isHapticsEnabled()) }
             var darkTheme by remember { mutableStateOf(scoreRepo.isDarkTheme()) }
@@ -57,9 +65,22 @@ class MainActivity : ComponentActivity() {
             var refreshKey by remember { mutableIntStateOf(0) }
 
             var customTracks by remember { mutableStateOf(customTrackRepo.loadAll()) }
+            var playlists by remember { mutableStateOf(playlistRepo.loadAll()) }
             var pendingImportDifficulty by remember { mutableStateOf(Difficulty.MEDIUM) }
             var importProgress by remember { mutableStateOf<Float?>(null) }
             var importError by remember { mutableStateOf<String?>(null) }
+            var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+
+            LaunchedEffect(Unit) {
+                val currentVersion = try {
+                    packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0"
+                } catch (_: Exception) {
+                    "1.0"
+                }
+                availableUpdate = withContext(Dispatchers.IO) {
+                    UpdateChecker.checkLatestRelease(currentVersion)
+                }
+            }
 
             val audioPickerLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.OpenDocument()
@@ -114,23 +135,39 @@ class MainActivity : ComponentActivity() {
                 val bestRanks = remember(refreshKey, allTracks) {
                     allTracks.associate { it.id to scoreRepo.getBestRank(it.id) }
                 }
+                val playlistBestScores = remember(refreshKey, playlists) {
+                    playlists.associate { it.id to scoreRepo.getPlaylistBestScore(it.id) }
+                }
+                val playlistBestRanks = remember(refreshKey, playlists) {
+                    playlists.associate { it.id to scoreRepo.getPlaylistBestRank(it.id) }
+                }
+                val completedTrackIds = remember(refreshKey, allTracks) {
+                    scoreRepo.getCompletedTrackIds(allTracks.map { it.id })
+                }
                 val bestCombo = remember(refreshKey) { scoreRepo.getBestCombo() }
 
-                BackHandler(enabled = selectedTrack != null) {
-                    selectedTrack = null
+                BackHandler(enabled = activeLaunchConfig != null) {
+                    activeLaunchConfig = null
                     refreshKey++
                 }
 
                 Crossfade(
-                    targetState = selectedTrack,
+                    targetState = activeLaunchConfig,
                     animationSpec = tween(220),
                     label = "screenCrossfade",
-                ) { track ->
-                    if (track == null) {
+                ) { launchConfig ->
+                    if (launchConfig == null) {
                         HomeScreen(
                             tracks = allTracks,
+                            playlists = playlists,
                             bestScores = bestScores,
                             bestRanks = bestRanks,
+                            playlistBestScores = playlistBestScores,
+                            playlistBestRanks = playlistBestRanks,
+                            completedTrackIds = completedTrackIds,
+                            preferredSpeedProvider = { targetId ->
+                                scoreRepo.getPreferredStartSpeed(targetId)
+                            },
                             bestCombo = bestCombo,
                             soundEnabled = soundEnabled,
                             hapticsEnabled = hapticsEnabled,
@@ -155,7 +192,11 @@ class MainActivity : ComponentActivity() {
                                     previewPlayer.stop()
                                 }
                                 customTrackRepo.deleteTrack(trackId)
-                                customTracks = customTrackRepo.loadAll()
+                                val updatedCustom = customTrackRepo.loadAll()
+                                customTracks = updatedCustom
+                                playlists = playlistRepo.pruneDeletedTracks(
+                                    updatedCustom.map { it.id }.toSet()
+                                )
                             },
                             onChangeAudioOffset = { newOffset ->
                                 audioOffsetMs = newOffset
@@ -191,27 +232,91 @@ class MainActivity : ComponentActivity() {
                                 }
                                 previewPlayer.togglePreview(previewTrack)
                             },
-                            onSelectTrack = { chosen ->
+                            onSelectTrack = { chosen, startSpeed ->
                                 previewPlayer.stop()
-                                selectedTrack = chosen
+                                val clamped = CompletionAndSpeedPolicy.clampStartSpeed(startSpeed)
+                                if (chosen.id in completedTrackIds) {
+                                    scoreRepo.setPreferredStartSpeed(chosen.id, clamped)
+                                }
+                                activeLaunchConfig = GameLaunchConfig(
+                                    tracks = listOf(chosen),
+                                    startSpeedMultiplier = clamped,
+                                )
+                            },
+                            onCreatePlaylist = { name, trackIds ->
+                                playlistRepo.create(name, trackIds)
+                                playlists = playlistRepo.loadAll()
+                            },
+                            onUpdatePlaylist = { updated ->
+                                playlistRepo.update(updated)
+                                playlists = playlistRepo.loadAll()
+                            },
+                            onDeletePlaylist = { playlistId ->
+                                playlistRepo.delete(playlistId)
+                                playlists = playlistRepo.loadAll()
+                            },
+                            onLaunchPlaylist = { playlist, startSpeed ->
+                                val resolved = playlistRepo.resolveTracks(playlist, customTracks)
+                                if (resolved.isNotEmpty()) {
+                                    previewPlayer.stop()
+                                    val clamped = CompletionAndSpeedPolicy.clampStartSpeed(startSpeed)
+                                    val unlocked = CompletionAndSpeedPolicy.isPlaylistSpeedSelectionUnlocked(
+                                        trackIds = resolved.map { it.id },
+                                        completedTrackIds = completedTrackIds,
+                                    )
+                                    if (unlocked) {
+                                        scoreRepo.setPreferredStartSpeed("playlist_${playlist.id}", clamped)
+                                    }
+                                    activeLaunchConfig = GameLaunchConfig(
+                                        tracks = resolved,
+                                        playlistId = playlist.id,
+                                        playlistName = playlist.name,
+                                        startSpeedMultiplier = clamped,
+                                    )
+                                }
+                            },
+                            availableUpdate = availableUpdate,
+                            onOpenUpdate = { info ->
+                                try {
+                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
+                                } catch (_: Exception) {
+                                }
                             },
                         )
                     } else {
+                        val bestBefore = if (launchConfig.isPlaylist && launchConfig.playlistId != null) {
+                            playlistBestScores[launchConfig.playlistId] ?: 0
+                        } else {
+                            bestScores[launchConfig.primaryTrack.id] ?: 0
+                        }
                         GameScreen(
-                            track = track,
+                            launchConfig = launchConfig,
                             synth = synth,
                             hapticsEnabled = hapticsEnabled,
                             audioOffsetMs = audioOffsetMs,
-                            bestScoreBefore = bestScores[track.id] ?: 0,
-                            onSaveScore = { score, maxCombo, rank ->
+                            bestScoreBefore = bestBefore,
+                            onTrackCompleted = { completedTrackId ->
+                                scoreRepo.markTrackCompleted(completedTrackId)
+                                refreshKey++
+                            },
+                            onSaveScore = { score, maxCombo, rank, finishedMelody, isPlaylist, playlistId ->
                                 scoreRepo.saveComboIfBest(maxCombo)
-                                scoreRepo.saveRankIfBest(track.id, rank)
-                                val isNew = scoreRepo.saveScoreIfBest(track.id, score)
+                                val isNew = if (isPlaylist && playlistId != null) {
+                                    scoreRepo.savePlaylistRankIfBest(playlistId, rank)
+                                    scoreRepo.savePlaylistScoreIfBest(playlistId, score)
+                                } else {
+                                    val trackId = launchConfig.primaryTrack.id
+                                    if (finishedMelody) {
+                                        scoreRepo.markTrackCompleted(trackId)
+                                    }
+                                    scoreRepo.saveRankIfBest(trackId, rank)
+                                    scoreRepo.saveScoreIfBest(trackId, score)
+                                }
                                 refreshKey++
                                 isNew
                             },
                             onExitToMenu = {
-                                selectedTrack = null
+                                activeLaunchConfig = null
                                 refreshKey++
                             },
                         )

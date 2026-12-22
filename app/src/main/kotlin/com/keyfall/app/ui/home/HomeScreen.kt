@@ -21,17 +21,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -39,13 +44,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
@@ -58,18 +66,36 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.keyfall.app.data.CompletionAndSpeedPolicy
+import com.keyfall.app.data.AppUpdateInfo
+import com.keyfall.app.data.CustomPlaylist
 import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.Difficulty
+import com.keyfall.app.game.SpeedProgression
 import com.keyfall.app.game.Track
 import com.keyfall.app.game.TrackLibrary
 import com.keyfall.app.ui.theme.KeyfallTheme
+import java.util.Locale
 import kotlin.math.roundToInt
+
+private sealed interface SpeedPickerTarget {
+    data class TrackTarget(val track: Track) : SpeedPickerTarget
+    data class PlaylistTarget(
+        val playlist: CustomPlaylist,
+        val resolvedTracks: List<Track>,
+    ) : SpeedPickerTarget
+}
 
 @Composable
 fun HomeScreen(
     tracks: List<Track>,
+    playlists: List<CustomPlaylist> = emptyList(),
     bestScores: Map<String, Int>,
     bestRanks: Map<String, TrackRank>,
+    playlistBestScores: Map<String, Int> = emptyMap(),
+    playlistBestRanks: Map<String, TrackRank> = emptyMap(),
+    completedTrackIds: Set<String> = emptySet(),
+    preferredSpeedProvider: (String) -> Float = { 1.0f },
     bestCombo: Int,
     soundEnabled: Boolean,
     hapticsEnabled: Boolean,
@@ -87,11 +113,24 @@ fun HomeScreen(
     onToggleHaptics: () -> Unit,
     onToggleTheme: () -> Unit,
     onTogglePreview: (Track) -> Unit,
-    onSelectTrack: (Track) -> Unit,
+    onSelectTrack: (Track, Float) -> Unit,
+    onCreatePlaylist: (name: String, trackIds: List<String>) -> Unit = { _, _ -> },
+    onUpdatePlaylist: (CustomPlaylist) -> Unit = {},
+    onDeletePlaylist: (String) -> Unit = {},
+    onLaunchPlaylist: (CustomPlaylist, Float) -> Unit = { _, _ -> },
+    availableUpdate: AppUpdateInfo? = null,
+    onOpenUpdate: (AppUpdateInfo) -> Unit = {},
 ) {
     val colors = KeyfallTheme.colors
     var showImportDialog by remember { mutableStateOf(false) }
     var showOffsetDialog by remember { mutableStateOf(false) }
+    var speedPickerTarget by remember { mutableStateOf<SpeedPickerTarget?>(null) }
+    var showPlaylistEditor by remember { mutableStateOf(false) }
+    var editingPlaylist by remember { mutableStateOf<CustomPlaylist?>(null) }
+    var editorSessionKey by remember { mutableIntStateOf(0) }
+
+    val customTracks = remember(tracks) { tracks.filter { it.isCustomAudio } }
+    val customTracksById = remember(customTracks) { customTracks.associateBy { it.id } }
 
     Box(
         modifier = Modifier
@@ -135,14 +174,53 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(22.dp))
 
-            // Title block
-            Text(
-                text = "KEYFALL",
-                fontSize = 36.sp,
-                fontWeight = FontWeight.Black,
-                letterSpacing = 3.sp,
-                color = colors.textPrimary,
-            )
+            // Title block + discreet side update badge when a newer GitHub release is available
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "KEYFALL",
+                    fontSize = 36.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 3.sp,
+                    color = colors.textPrimary,
+                )
+
+                AnimatedVisibility(
+                    visible = availableUpdate != null,
+                    enter = fadeIn() + scaleIn(initialScale = 0.9f),
+                    exit = fadeOut(),
+                ) {
+                    val info = availableUpdate ?: return@AnimatedVisibility
+                    Surface(
+                        onClick = { onOpenUpdate(info) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.goldSoft,
+                        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.5f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.gold)
+                            )
+                            Text(
+                                text = "Обнова ${info.latestVersion}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.gold,
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(4.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -173,7 +251,7 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Section header + BT offset + "+ Свой трек" buttons
+            // Section header + BT offset + "+ Свой трек" + "+ Плейлист" buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -187,33 +265,53 @@ fun HomeScreen(
                     color = colors.textLight,
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val offsetText = when {
-                        audioOffsetMs > 0 -> "BT +${audioOffsetMs}мс"
-                        audioOffsetMs < 0 -> "BT ${audioOffsetMs}мс"
-                        else -> "BT 0мс"
-                    }
-                    Surface(
-                        onClick = { showOffsetDialog = true },
-                        shape = RoundedCornerShape(999.dp),
-                        color = if (audioOffsetMs != 0) colors.goldSoft else colors.surface,
-                        border = BorderStroke(
-                            1.dp,
-                            if (audioOffsetMs != 0) colors.gold.copy(alpha = 0.45f) else colors.hairline,
+                val offsetText = when {
+                    audioOffsetMs > 0 -> "BT +${audioOffsetMs}мс"
+                    audioOffsetMs < 0 -> "BT ${audioOffsetMs}мс"
+                    else -> "BT 0мс"
+                }
+                Surface(
+                    onClick = { showOffsetDialog = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (audioOffsetMs != 0) colors.goldSoft else colors.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (audioOffsetMs != 0) colors.gold.copy(alpha = 0.45f) else colors.hairline,
+                    ),
+                ) {
+                    Text(
+                        text = offsetText,
+                        style = TextStyle(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                            color = if (audioOffsetMs != 0) colors.gold else colors.textMuted,
                         ),
-                    ) {
-                        Text(
-                            text = offsetText,
-                            style = TextStyle(
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFeatureSettings = "tnum",
-                                color = if (audioOffsetMs != 0) colors.gold else colors.textMuted,
-                            ),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
 
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (playlists.isNotEmpty()) {
+                        "ПЛЕЙЛИСТЫ (${playlists.size})"
+                    } else {
+                        "СВОИ ТРЕКИ И ПЛЕЙЛИСТЫ"
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.3.sp,
+                    color = colors.textLight,
+                )
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Surface(
                         onClick = { if (importProgress == null) showImportDialog = true },
                         shape = RoundedCornerShape(999.dp),
@@ -225,6 +323,25 @@ fun HomeScreen(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = colors.accent,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                    }
+
+                    Surface(
+                        onClick = {
+                            editingPlaylist = null
+                            editorSessionKey++
+                            showPlaylistEditor = true
+                        },
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.goldSoft,
+                        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.40f)),
+                    ) {
+                        Text(
+                            text = "+ Плейлист",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.gold,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         )
                     }
@@ -319,9 +436,61 @@ fun HomeScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
+                if (playlists.isNotEmpty()) {
+                    items(playlists, key = { "playlist_${it.id}" }) { playlist ->
+                        val resolvedTracks = remember(playlist.trackIds, customTracksById) {
+                            playlist.trackIds.mapNotNull { customTracksById[it] }
+                        }
+                        val playlistCompleted = CompletionAndSpeedPolicy.isPlaylistSpeedSelectionUnlocked(
+                            trackIds = resolvedTracks.map { it.id },
+                            completedTrackIds = completedTrackIds,
+                        )
+                        val prefSpeed = preferredSpeedProvider("playlist_${playlist.id}")
+                        PlaylistCard(
+                            playlist = playlist,
+                            resolvedTracks = resolvedTracks,
+                            bestScore = playlistBestScores[playlist.id] ?: 0,
+                            bestRank = playlistBestRanks[playlist.id] ?: TrackRank.NONE,
+                            isSpeedUnlocked = playlistCompleted,
+                            preferredSpeed = prefSpeed,
+                            onPlay = {
+                                if (resolvedTracks.isNotEmpty()) {
+                                    if (playlistCompleted) {
+                                        speedPickerTarget = SpeedPickerTarget.PlaylistTarget(playlist, resolvedTracks)
+                                    } else {
+                                        onLaunchPlaylist(playlist, 1.0f)
+                                    }
+                                }
+                            },
+                            onEdit = {
+                                editingPlaylist = playlist
+                                editorSessionKey++
+                                showPlaylistEditor = true
+                            },
+                            onDelete = { onDeletePlaylist(playlist.id) },
+                        )
+                    }
+
+                    item(key = "tracks_divider") {
+                        Text(
+                            text = "ВСЕ ТРЕКИ",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp,
+                            color = colors.textLight,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
+
                 items(tracks, key = { it.id }) { track ->
                     val best = bestScores[track.id] ?: 0
                     val rank = bestRanks[track.id] ?: TrackRank.NONE
+                    val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
+                        trackId = track.id,
+                        completedTrackIds = completedTrackIds,
+                    )
+                    val prefSpeed = preferredSpeedProvider(track.id)
                     TrackCard(
                         track = track,
                         bestScore = best,
@@ -332,6 +501,8 @@ fun HomeScreen(
                             best >= 30 -> 1
                             else -> 0
                         },
+                        isCompleted = isCompleted,
+                        preferredSpeed = prefSpeed,
                         isPreviewing = previewingTrackId == track.id,
                         onTogglePreview = { onTogglePreview(track) },
                         onDelete = if (track.isCustomAudio) {
@@ -339,7 +510,13 @@ fun HomeScreen(
                         } else {
                             null
                         },
-                        onClick = { onSelectTrack(track) },
+                        onClick = {
+                            if (isCompleted) {
+                                speedPickerTarget = SpeedPickerTarget.TrackTarget(track)
+                            } else {
+                                onSelectTrack(track, 1.0f)
+                            }
+                        },
                     )
                 }
             }
@@ -372,6 +549,74 @@ fun HomeScreen(
                 onPlayTick = onPlayCalibrationTick,
                 onDismiss = { showOffsetDialog = false },
             )
+        }
+
+        // Pre-launch speed selector overlay (R6)
+        AnimatedVisibility(
+            visible = speedPickerTarget != null,
+            enter = fadeIn() + scaleIn(initialScale = 0.95f),
+            exit = fadeOut(),
+        ) {
+            val target = speedPickerTarget
+            if (target != null) {
+                val targetKey = when (target) {
+                    is SpeedPickerTarget.TrackTarget -> target.track.id
+                    is SpeedPickerTarget.PlaylistTarget -> "playlist_${target.playlist.id}"
+                }
+                val targetTitle = when (target) {
+                    is SpeedPickerTarget.TrackTarget -> target.track.title
+                    is SpeedPickerTarget.PlaylistTarget -> target.playlist.name
+                }
+                val targetSubtitle = when (target) {
+                    is SpeedPickerTarget.TrackTarget -> "Трек пройден · можно выбрать начальную скорость"
+                    is SpeedPickerTarget.PlaylistTarget ->
+                        "Плейлист (${target.resolvedTracks.size} треков) · все треки пройдены"
+                }
+                key(targetKey) {
+                    SpeedSelectorOverlay(
+                        title = targetTitle,
+                        subtitle = targetSubtitle,
+                        initialSpeed = preferredSpeedProvider(targetKey),
+                        onDismiss = { speedPickerTarget = null },
+                        onStart = { chosenSpeed ->
+                            speedPickerTarget = null
+                            when (target) {
+                                is SpeedPickerTarget.TrackTarget -> onSelectTrack(target.track, chosenSpeed)
+                                is SpeedPickerTarget.PlaylistTarget -> onLaunchPlaylist(target.playlist, chosenSpeed)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        // Playlist builder / editor overlay (R5)
+        AnimatedVisibility(
+            visible = showPlaylistEditor,
+            enter = fadeIn() + scaleIn(initialScale = 0.95f),
+            exit = fadeOut(),
+        ) {
+            key(editorSessionKey) {
+                PlaylistEditorOverlay(
+                    existingPlaylist = editingPlaylist,
+                    customTracks = customTracks,
+                    onDismiss = { showPlaylistEditor = false },
+                    onSave = { name, selectedIds ->
+                        showPlaylistEditor = false
+                        val existing = editingPlaylist
+                        if (existing == null) {
+                            onCreatePlaylist(name, selectedIds)
+                        } else {
+                            onUpdatePlaylist(
+                                existing.copy(
+                                    name = name,
+                                    trackIds = selectedIds,
+                                )
+                            )
+                        }
+                    },
+                )
+            }
         }
     }
 }
@@ -808,6 +1053,8 @@ private fun TrackCard(
     bestScore: Int,
     bestRank: TrackRank,
     stars: Int,
+    isCompleted: Boolean,
+    preferredSpeed: Float,
     isPreviewing: Boolean,
     onTogglePreview: () -> Unit,
     onDelete: (() -> Unit)?,
@@ -919,6 +1166,26 @@ private fun TrackCard(
                             letterSpacing = 1.sp,
                         )
                     }
+                    if (isCompleted) {
+                        val speedBadge = if (preferredSpeed > 1.005f) {
+                            String.format(Locale.US, "⚡ %.1f×", preferredSpeed)
+                        } else {
+                            "⚡ Скорость"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = colors.accentSoft,
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.30f)),
+                        ) {
+                            Text(
+                                text = speedBadge,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     if (onDelete != null) {
                         Surface(
                             onClick = onDelete,
@@ -1021,6 +1288,672 @@ private fun TrackCard(
     }
 }
 
+@Composable
+private fun PlaylistCard(
+    playlist: CustomPlaylist,
+    resolvedTracks: List<Track>,
+    bestScore: Int,
+    bestRank: TrackRank,
+    isSpeedUnlocked: Boolean,
+    preferredSpeed: Float,
+    onPlay: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = KeyfallTheme.colors
+    val canPlay = resolvedTracks.isNotEmpty()
+    val totalSec = resolvedTracks.sumOf { it.durationSec.toDouble() }.toInt()
+    val durationLabel = if (totalSec > 0) {
+        val m = totalSec / 60
+        val s = totalSec % 60
+        String.format(Locale.US, "%d:%02d", m, s)
+    } else {
+        null
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(enabled = canPlay, onClick = onPlay),
+        shape = RoundedCornerShape(20.dp),
+        color = colors.card,
+        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.38f)),
+        shadowElevation = if (colors.isDark) 0.dp else 2.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = colors.goldSoft,
+                    ) {
+                        Text(
+                            text = "ПЛЕЙЛИСТ",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = colors.gold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                    if (bestRank != TrackRank.NONE) {
+                        val (rBg, rFg) = when (bestRank) {
+                            TrackRank.S -> colors.goldSoft to colors.gold
+                            TrackRank.A -> colors.accentSoft to colors.accent
+                            TrackRank.B -> colors.okSoft to colors.ok
+                            TrackRank.C -> colors.surface to colors.textMuted
+                            TrackRank.NONE -> colors.surface to colors.textMuted
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = rBg,
+                            border = BorderStroke(1.dp, rFg.copy(alpha = 0.35f)),
+                        ) {
+                            Text(
+                                text = bestRank.label,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                color = rFg,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                    if (isSpeedUnlocked) {
+                        val speedBadge = if (preferredSpeed > 1.005f) {
+                            String.format(Locale.US, "⚡ %.1f×", preferredSpeed)
+                        } else {
+                            "⚡ Скорость"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = colors.accentSoft,
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.30f)),
+                        ) {
+                            Text(
+                                text = speedBadge,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text(
+                    text = playlist.name,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                val infoText = if (!canPlay) {
+                    "Нет доступных треков"
+                } else if (durationLabel != null) {
+                    "${resolvedTracks.size} трек(а/ов) · $durationLabel"
+                } else {
+                    "${resolvedTracks.size} трек(а/ов)"
+                }
+                Text(
+                    text = infoText,
+                    fontSize = 12.sp,
+                    color = if (canPlay) colors.textMuted else colors.error,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(horizontalAlignment = Alignment.End) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Surface(
+                        onClick = onEdit,
+                        shape = CircleShape,
+                        color = colors.surface,
+                        border = BorderStroke(1.dp, colors.hairline),
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "✎",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = onDelete,
+                        shape = CircleShape,
+                        color = colors.errorSoft,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "✕",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.error,
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = onPlay,
+                        enabled = canPlay,
+                        shape = CircleShape,
+                        color = if (canPlay) colors.buttonBg else colors.hairline,
+                        modifier = Modifier
+                            .size(42.dp)
+                            .alpha(if (canPlay) 1f else 0.45f),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = "▶",
+                                fontSize = 14.sp,
+                                color = if (canPlay) colors.buttonFg else colors.textMuted,
+                                modifier = Modifier.padding(start = 2.dp),
+                            )
+                        }
+                    }
+                }
+                if (bestScore > 0) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "$bestScore",
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                            color = colors.textMuted,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpeedSelectorOverlay(
+    title: String,
+    subtitle: String,
+    initialSpeed: Float,
+    onDismiss: () -> Unit,
+    onStart: (Float) -> Unit,
+) {
+    val colors = KeyfallTheme.colors
+    var selectedSpeed by remember(initialSpeed) {
+        mutableFloatStateOf(
+            SpeedProgression.START_PRESETS.minByOrNull { kotlin.math.abs(it - initialSpeed) } ?: 1.0f
+        )
+    }
+    val topRow = SpeedProgression.START_PRESETS.take(3)
+    val bottomRow = SpeedProgression.START_PRESETS.drop(3)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.scrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+            shape = RoundedCornerShape(26.dp),
+            color = colors.card,
+            border = BorderStroke(1.dp, colors.hairline),
+            shadowElevation = 14.dp,
+        ) {
+            Column(modifier = Modifier.padding(24.dp)) {
+                Text(
+                    text = "НАСТРОЙКА СТАРТА",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.8.sp,
+                    color = colors.textLight,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = title,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = subtitle,
+                    fontSize = 13.sp,
+                    color = colors.textMuted,
+                    lineHeight = 18.sp,
+                )
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    text = "НАЧАЛЬНАЯ СКОРОСТЬ",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.3.sp,
+                    color = colors.textLight,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                listOf(topRow, bottomRow).forEachIndexed { rowIdx, rowPresets ->
+                    if (rowIdx > 0) Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        rowPresets.forEach { preset ->
+                            val active = kotlin.math.abs(selectedSpeed - preset) < 0.02f
+                            Surface(
+                                onClick = { selectedSpeed = preset },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (active) colors.accentSoft else colors.surface,
+                                border = BorderStroke(
+                                    width = if (active) 1.5.dp else 1.dp,
+                                    color = if (active) colors.accent else colors.hairline,
+                                ),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 11.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = String.format(Locale.US, "%.1f×", preset),
+                                        style = TextStyle(
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFeatureSettings = "tnum",
+                                            color = if (active) colors.accent else colors.textPrimary,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(22.dp))
+
+                Button(
+                    onClick = { onStart(selectedSpeed) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.buttonBg,
+                        contentColor = colors.buttonFg,
+                    ),
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "Старт · %.1f×", selectedSpeed),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, colors.hairline),
+                ) {
+                    Text("Отмена", color = colors.textMuted, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistEditorOverlay(
+    existingPlaylist: CustomPlaylist?,
+    customTracks: List<Track>,
+    onDismiss: () -> Unit,
+    onSave: (name: String, selectedTrackIds: List<String>) -> Unit,
+) {
+    val colors = KeyfallTheme.colors
+    val validIds = remember(customTracks) { customTracks.map { it.id }.toSet() }
+    var name by remember { mutableStateOf(existingPlaylist?.name ?: "") }
+    var selectedIds by remember {
+        mutableStateOf(
+            (existingPlaylist?.trackIds ?: emptyList()).filter { it in validIds }
+        )
+    }
+    val customTracksById = remember(customTracks) { customTracks.associateBy { it.id } }
+    val canSave = name.isNotBlank() && selectedIds.isNotEmpty()
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.scrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onDismiss,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                ),
+            shape = RoundedCornerShape(26.dp),
+            color = colors.card,
+            border = BorderStroke(1.dp, colors.hairline),
+            shadowElevation = 14.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(22.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = if (existingPlaylist == null) "НОВЫЙ ПЛЕЙЛИСТ" else "РЕДАКТИРОВАТЬ ПЛЕЙЛИСТ",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.6.sp,
+                    color = colors.textLight,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (existingPlaylist == null) "Соберите плейлист" else existingPlaylist.name,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    label = { Text("Название плейлиста", fontSize = 12.sp) },
+                    placeholder = { Text("Например: Вечерний сет", fontSize = 13.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = colors.accent,
+                        unfocusedBorderColor = colors.hairline,
+                        focusedTextColor = colors.textPrimary,
+                        unfocusedTextColor = colors.textPrimary,
+                        focusedLabelColor = colors.accent,
+                        unfocusedLabelColor = colors.textMuted,
+                    ),
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                if (customTracks.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.surface,
+                        border = BorderStroke(1.dp, colors.hairline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Сначала импортируйте аудио-трек",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textMuted,
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
+                } else {
+                    if (selectedIds.isNotEmpty()) {
+                        Text(
+                            text = "ПОРЯДОК ВОСПРОИЗВЕДЕНИЯ (${selectedIds.size})",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.3.sp,
+                            color = colors.textLight,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 165.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            selectedIds.forEachIndexed { idx, trackId ->
+                                val tr = customTracksById[trackId] ?: return@forEachIndexed
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = colors.accentSoft.copy(alpha = 0.65f),
+                                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.30f)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}. ${tr.title}",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            Surface(
+                                                onClick = {
+                                                    if (idx > 0) {
+                                                        val mutable = selectedIds.toMutableList()
+                                                        val tmp = mutable[idx - 1]
+                                                        mutable[idx - 1] = mutable[idx]
+                                                        mutable[idx] = tmp
+                                                        selectedIds = mutable
+                                                    }
+                                                },
+                                                enabled = idx > 0,
+                                                shape = CircleShape,
+                                                color = colors.card,
+                                                modifier = Modifier
+                                                    .size(26.dp)
+                                                    .alpha(if (idx > 0) 1f else 0.35f),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text("↑", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                                                }
+                                            }
+                                            Surface(
+                                                onClick = {
+                                                    if (idx < selectedIds.lastIndex) {
+                                                        val mutable = selectedIds.toMutableList()
+                                                        val tmp = mutable[idx + 1]
+                                                        mutable[idx + 1] = mutable[idx]
+                                                        mutable[idx] = tmp
+                                                        selectedIds = mutable
+                                                    }
+                                                },
+                                                enabled = idx < selectedIds.lastIndex,
+                                                shape = CircleShape,
+                                                color = colors.card,
+                                                modifier = Modifier
+                                                    .size(26.dp)
+                                                    .alpha(if (idx < selectedIds.lastIndex) 1f else 0.35f),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text("↓", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                                                }
+                                            }
+                                            Surface(
+                                                onClick = {
+                                                    selectedIds = selectedIds.filterIndexed { i, _ -> i != idx }
+                                                },
+                                                shape = CircleShape,
+                                                color = colors.errorSoft,
+                                                modifier = Modifier.size(26.dp),
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Text("✕", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = colors.error)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+
+                    Text(
+                        text = "ДОСТУПНЫЕ СВОИ ТРЕКИ",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.3.sp,
+                        color = colors.textLight,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 175.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        customTracks.forEach { track ->
+                            val isSelected = track.id in selectedIds
+                            Surface(
+                                onClick = {
+                                    selectedIds = if (isSelected) {
+                                        selectedIds.filterNot { it == track.id }
+                                    } else {
+                                        selectedIds + track.id
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (isSelected) colors.okSoft else colors.surface,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isSelected) colors.ok.copy(alpha = 0.45f) else colors.hairline,
+                                ),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = track.title,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${track.composer} · ${track.difficulty.label}",
+                                            fontSize = 11.sp,
+                                            color = colors.textMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isSelected) "✓" else "+",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isSelected) colors.ok else colors.accent,
+                                        modifier = Modifier.padding(start = 8.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Button(
+                    onClick = { onSave(name.trim(), selectedIds) },
+                    enabled = canSave,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.buttonBg,
+                        contentColor = colors.buttonFg,
+                        disabledContainerColor = colors.hairline,
+                        disabledContentColor = colors.textMuted,
+                    ),
+                ) {
+                    Text("Сохранить", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, colors.hairline),
+                ) {
+                    Text("Отмена", color = colors.textMuted, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
 @Preview(showBackground = true, widthDp = 412, heightDp = 915)
 @Composable
 fun HomeScreenPreview() {
@@ -1029,6 +1962,8 @@ fun HomeScreenPreview() {
             tracks = TrackLibrary.tracks,
             bestScores = mapOf("fur_elise" to 142, "interstellar" to 96),
             bestRanks = mapOf("fur_elise" to TrackRank.S, "interstellar" to TrackRank.A),
+            completedTrackIds = setOf("fur_elise"),
+            preferredSpeedProvider = { if (it == "fur_elise") 1.2f else 1.0f },
             bestCombo = 47,
             soundEnabled = true,
             hapticsEnabled = true,
@@ -1046,7 +1981,7 @@ fun HomeScreenPreview() {
             onToggleHaptics = {},
             onToggleTheme = {},
             onTogglePreview = {},
-            onSelectTrack = {},
+            onSelectTrack = { _, _ -> },
         )
     }
 }
