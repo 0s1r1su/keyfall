@@ -2,7 +2,19 @@ package com.keyfall.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.compose.runtime.Immutable
 import com.keyfall.app.game.SpeedProgression
+
+@Immutable
+data class LibraryStatsSnapshot(
+    val bestScores: Map<String, Int>,
+    val bestRanks: Map<String, TrackRank>,
+    val playlistBestScores: Map<String, Int>,
+    val playlistBestRanks: Map<String, TrackRank>,
+    val completedTrackIds: Set<String>,
+    val preferredSpeeds: Map<String, Float>,
+    val bestCombo: Int,
+)
 
 object CompletionAndSpeedPolicy {
     fun clampStartSpeed(multiplier: Float): Float =
@@ -149,5 +161,43 @@ class ScoreRepository(context: Context) {
         if (rank.order > prev.order) {
             prefs.edit().putString("playlist_best_rank_$playlistId", rank.name).apply()
         }
+    }
+
+    fun loadLibraryStats(
+        trackIds: Collection<String>,
+        playlistIds: Collection<String>,
+    ): LibraryStatsSnapshot {
+        val bestScores = HashMap<String, Int>(trackIds.size)
+        val bestRanks = HashMap<String, TrackRank>(trackIds.size)
+        val completed = LinkedHashSet<String>()
+        val preferredSpeeds = HashMap<String, Float>(trackIds.size + playlistIds.size)
+
+        for (id in trackIds) {
+            bestScores[id] = getBestScore(id)
+            bestRanks[id] = getBestRank(id)
+            if (isTrackCompleted(id)) {
+                completed.add(id)
+            }
+            preferredSpeeds[id] = getPreferredStartSpeed(id)
+        }
+
+        val playlistBestScores = HashMap<String, Int>(playlistIds.size)
+        val playlistBestRanks = HashMap<String, TrackRank>(playlistIds.size)
+        for (pid in playlistIds) {
+            playlistBestScores[pid] = getPlaylistBestScore(pid)
+            playlistBestRanks[pid] = getPlaylistBestRank(pid)
+            val speedKey = "playlist_$pid"
+            preferredSpeeds[speedKey] = getPreferredStartSpeed(speedKey)
+        }
+
+        return LibraryStatsSnapshot(
+            bestScores = bestScores,
+            bestRanks = bestRanks,
+            playlistBestScores = playlistBestScores,
+            playlistBestRanks = playlistBestRanks,
+            completedTrackIds = completed,
+            preferredSpeeds = preferredSpeeds,
+            bestCombo = getBestCombo(),
+        )
     }
 }

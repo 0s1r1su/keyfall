@@ -1,10 +1,13 @@
 package com.keyfall.app.game
 
+import androidx.compose.runtime.Immutable
+
 /**
  * Waypoint along a hold tile trajectory.
  * progress = 0f is the bottom/start edge (enters hit zone first),
  * progress = 1f is the top/end edge (completes hold).
  */
+@Immutable
 data class HoldNode(
     val progress: Float,
     val lane: Int,
@@ -13,11 +16,13 @@ data class HoldNode(
 /**
  * Pure-Kotlin launch descriptor for single-track or sequential playlist gameplay.
  */
+@Immutable
 data class GameLaunchConfig(
     val tracks: List<Track>,
     val playlistId: String? = null,
     val playlistName: String? = null,
     val startSpeedMultiplier: Float = 1.0f,
+    val launchSessionId: Long = 0L,
 ) {
     init {
         require(tracks.isNotEmpty()) { "GameLaunchConfig requires at least one track" }
@@ -30,6 +35,7 @@ data class GameLaunchConfig(
 /**
  * Short independent tap note spawned alongside a sustained hold tile on the opposite half.
  */
+@Immutable
 data class AccompanimentTap(
     val lane: Int,
     val midiNote: Int,
@@ -40,6 +46,7 @@ data class AccompanimentTap(
 /**
  * Pre-planned or generated event for synth charts (pure Kotlin, deterministic).
  */
+@Immutable
 data class SynthChartEvent(
     val index: Int,
     val midiNote: Int,

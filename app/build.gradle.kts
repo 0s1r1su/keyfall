@@ -18,8 +18,8 @@ android {
     applicationId = "com.keyfall.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 2
-    versionName = "1.1"
+    versionCode = 3
+    versionName = "1.2"
   }
 
   signingConfigs {
@@ -104,4 +104,7 @@ dependencies {
   implementation(libs.androidx.navigation3.ui)
   implementation(libs.androidx.navigation3.runtime)
   implementation(libs.androidx.lifecycle.viewmodel.navigation3)
+
+  // Serialization
+  implementation(libs.kotlinx.serialization.json)
 }

@@ -28,5 +28,7 @@ interface AudioClockController {
      */
     fun activateStandbyAndStart(speed: Float)
 
+    fun setErrorListener(listener: ((String) -> Unit)?) {}
+
     fun release()
 }

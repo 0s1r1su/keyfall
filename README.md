@@ -1,4 +1,4 @@
-# Keyfall
+# Keyfall (v1.2)
 
 Минималистичная ритм-игра на реакцию для Android в стиле **«Классика+»** на **Jetpack Compose** с полифоническим синтезатором, режимом Fever, двойными плитками-аккордами и импортом собственной музыки (MP3 / FLAC / WAV / OGG / M4A).
 
@@ -14,10 +14,12 @@
 
 ## Сборка
 
-Требуется Android SDK 36 и JDK 17/21:
+Требуется Android SDK 36 и **полный JDK** (не JRE — необходим `javac`):
+- Поддерживаются **JDK 17** и **JDK 21** (включая портативный JDK 21, например `export JAVA_HOME="$HOME/.local/jdks/jdk-21"`).
+- **JDK 25+ / JDK 27 не поддерживается** AGP 9.0.1 (падает на шаге `jlink`).
 
 ```bash
-./gradlew assembleDebug testDebugUnitTest
+export JAVA_HOME="$HOME/.local/jdks/jdk-21" ANDROID_HOME="$HOME/Android/Sdk" && ./gradlew assembleDebug testDebugUnitTest lintDebug --no-daemon
 ```
 
 Для релизной сборки с R8-оптимизацией (~1.1 МБ):

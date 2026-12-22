@@ -6,6 +6,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.keyfall.app.game.Track
+import com.keyfall.app.util.AppLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +24,10 @@ import kotlinx.coroutines.launch
 class MelodyPreviewPlayer(
     private val synth: PianoSynth,
 ) {
+    private companion object {
+        const val TAG = "MelodyPreviewPlayer"
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var previewJob: Job? = null
     private var activeVoiceId: Int = -1
@@ -63,7 +69,10 @@ class MelodyPreviewPlayer(
                 }
                 mediaPlayer = mp
                 delay(10_000L)
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Custom audio preview playback failed for $trackId", e)
             } finally {
                 releaseMediaPlayer()
                 if (playingTrackId == trackId) {
@@ -128,7 +137,8 @@ class MelodyPreviewPlayer(
             try {
                 if (mp.isPlaying) mp.stop()
                 mp.release()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Failed to release preview MediaPlayer", e)
             }
         }
         mediaPlayer = null

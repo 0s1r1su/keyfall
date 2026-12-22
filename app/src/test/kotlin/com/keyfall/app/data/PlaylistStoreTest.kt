@@ -3,12 +3,14 @@ package com.keyfall.app.data
 import com.keyfall.app.audio.TimedBeatNote
 import com.keyfall.app.game.Difficulty
 import com.keyfall.app.game.Track
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 
 class PlaylistStoreTest {
 
@@ -122,5 +124,30 @@ class PlaylistStoreTest {
                 completed,
             )
         )
+    }
+
+    @Test
+    fun loadOutcomeQuarantinesCorruptPayloadsAndPreservesBytes() {
+        val corruptPayloads = listOf(
+            "empty_obj" to "{}",
+            "bad_key" to """{"bad": 1}""",
+            "zero_version" to """{"version": 0, "playlists": []}""",
+        )
+
+        for ((caseName, payload) in corruptPayloads) {
+            val dir = tempFolder.newFolder("playlist_corrupt_$caseName")
+            val storageFile = File(dir, "playlists.json")
+            val expectedBytes = payload.toByteArray(Charsets.UTF_8)
+            storageFile.writeBytes(expectedBytes)
+
+            val result = PlaylistStore(storageFile).loadOutcome()
+            assertTrue("Expected LoadResult.Corrupted for $caseName, got $result", result is PlaylistStore.LoadResult.Corrupted)
+            val backup = (result as PlaylistStore.LoadResult.Corrupted).backup
+
+            assertTrue("Expected .corrupt- backup for $caseName", backup.name.startsWith("playlists.json.corrupt-"))
+            assertTrue(backup.exists())
+            assertFalse("Original corrupted playlists.json should be moved to backup for $caseName", storageFile.exists())
+            assertArrayEquals("Backup bytes should match original payload for $caseName", expectedBytes, backup.readBytes())
+        }
     }
 }

@@ -5,17 +5,29 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import androidx.compose.runtime.Immutable
 import com.keyfall.app.game.ChartGenerator
 import com.keyfall.app.game.Difficulty
 import com.keyfall.app.game.HoldNode
+import com.keyfall.app.util.AppLog
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.ln
 import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
+@Immutable
 data class TimedBeatNote(
     val timeSec: Float,
     val durationSec: Float = 0f, // >= 0.38f renders as a hold (long) tile
@@ -34,6 +46,13 @@ data class AnalyzedBeatmap(
     val notes: List<TimedBeatNote>,
 )
 
+data class TempoEstimate(
+    val bpm: Float,
+    val periodFrames: Float,
+    val phaseFrames: Float,
+    val confidence: Float,
+)
+
 /**
  * Pure-Kotlin on-device audio beat & onset analyzer using Android MediaExtractor + MediaCodec.
  * Supports:
@@ -41,14 +60,29 @@ data class AnalyzedBeatmap(
  * - Encoded formats via MediaCodec (MP3, AAC/M4A, OGG/Vorbis, Opus, compressed FLAC)
  * - 8-bit, 16-bit, 24-bit packed, 32-bit int, and 32-bit float PCM.
  * - 3-band energy separation (bass < 220 Hz, mid 220..2200 Hz, high > 2200 Hz).
+ * - Autocorrelation tempo (70-180 BPM) & phase estimation with difficulty-aware grid quantization.
  */
 object AudioBeatAnalyzer {
 
+    private const val TAG = "AudioBeatAnalyzer"
     private const val FRAME_MS = 20 // 50 frames per second
-    private const val MAX_ANALYZE_SEC = 420f
+    internal const val MAX_ANALYZE_SEC = 1200f // 20 minutes
     private const val MIN_FIRST_NOTE_SEC = 0.22f
     private const val BASS_CUTOFF_HZ = 220.0
     private const val MID_CUTOFF_HZ = 2200.0
+    private const val QUANTIZE_TOLERANCE_SEC = 0.040f
+    private const val MIN_TEMPO_CONFIDENCE = 1.35f
+
+    private data class CandidatePeak(
+        val frame: Int,
+        val threshold: Float,
+    )
+
+    private data class SelectedPeak(
+        val frame: Int,
+        val timeSec: Float,
+        val fluxValue: Float,
+    )
 
     fun analyze(
         audioFile: File,
@@ -74,7 +108,7 @@ object AudioBeatAnalyzer {
 
             extractor.selectTrack(audioTrackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME)!!
-            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            val sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(1)
             val channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             val pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                 format.getInteger(MediaFormat.KEY_PCM_ENCODING)
@@ -98,20 +132,19 @@ object AudioBeatAnalyzer {
 
             onProgress(0.90f)
 
-            val actualDurationSec = (accumulator.totalDecodedSamples.toFloat() / accumulator.sampleRate)
-                .coerceAtLeast(if (durationUs > 0) durationUs / 1_000_000f else 1f)
-
-            val notes = extractNotesFromBandEnergies(
+            val beatmap = buildAnalyzedBeatmapFromEnergies(
+                totalDecodedSamples = accumulator.totalDecodedSamples,
+                sampleRate = accumulator.sampleRate.coerceAtLeast(1),
+                durationUs = durationUs,
                 bass = accumulator.bassEnergies,
                 mid = accumulator.midEnergies,
                 high = accumulator.highEnergies,
                 difficulty = difficulty,
-                durationSec = actualDurationSec,
                 frameMs = FRAME_MS,
             )
 
             onProgress(1.0f)
-            return AnalyzedBeatmap(durationSec = actualDurationSec, notes = notes)
+            return beatmap
         } finally {
             extractor.release()
         }
@@ -147,7 +180,7 @@ object AudioBeatAnalyzer {
 
         fun updateFormat(outFmt: MediaFormat) {
             if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(1)
                 samplesPerFrame = (sampleRate * FRAME_MS / 1000).coerceAtLeast(128)
                 lpBassAlpha = computeLpAlpha(sampleRate, BASS_CUTOFF_HZ)
                 lpMidAlpha = computeLpAlpha(sampleRate, MID_CUTOFF_HZ)
@@ -290,7 +323,8 @@ object AudioBeatAnalyzer {
         } finally {
             try {
                 codec.stop()
-            } catch (_: IllegalStateException) {
+            } catch (e: IllegalStateException) {
+                AppLog.w(TAG, "MediaCodec stop failed", e)
             }
             codec.release()
         }
@@ -299,7 +333,8 @@ object AudioBeatAnalyzer {
     private fun createAudioDecoder(format: MediaFormat, mime: String): MediaCodec {
         val codecName = try {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "findDecoderForFormat failed for $mime, using createDecoderByType", e)
             null
         }
         return if (codecName != null) {
@@ -338,24 +373,13 @@ object AudioBeatAnalyzer {
         }
     }
 
-    /**
-     * Pure-Kotlin beatmap extraction seam from 3-band per-frame RMS energies.
-     * Can be unit-tested on JVM without Android MediaExtractor/MediaCodec.
-     */
-    fun extractNotesFromBandEnergies(
+    internal fun computeOnsetFlux(
         bass: List<Float>,
         mid: List<Float>,
         high: List<Float>,
-        difficulty: Difficulty,
-        durationSec: Float,
-        frameMs: Int = FRAME_MS,
-        baseSpeed: Float = ChartGenerator.defaultAudioBaseSpeed(difficulty),
-    ): List<TimedBeatNote> {
+    ): FloatArray {
         val n = minOf(bass.size, mid.size, high.size)
-        if (n < 10) return emptyList()
-
-        val safeFrameMs = frameMs.coerceAtLeast(1)
-        val frameSec = safeFrameMs / 1000f
+        if (n < 2) return FloatArray(0)
 
         var maxEnergy = 0.0001f
         for (i in 0 until n) {
@@ -370,6 +394,238 @@ object AudioBeatAnalyzer {
             val dHigh = max(0f, high[i] - high[i - 1])
             flux[i] = (dBass * 1.30f + dMid * 1.05f + dHigh * 0.90f) / maxEnergy
         }
+        return flux
+    }
+
+    /**
+     * Pure-JVM tempo (70-180 BPM) & beat-phase estimator from onset flux using
+     * normalized autocorrelation, octave check, parabolic refinement, and circular weighted mean.
+     */
+    internal fun estimateTempoAndPhase(
+        flux: FloatArray,
+        frameMs: Int = FRAME_MS,
+    ): TempoEstimate? {
+        val n = flux.size
+        val safeFrameMs = frameMs.coerceAtLeast(1)
+        val frameSec = safeFrameMs / 1000f
+        val minLag = floor(60f / 180f / frameSec).toInt().coerceAtLeast(2)
+        val maxLag = ceil(60f / 70f / frameSec).toInt().coerceAtMost(n / 2 - 1)
+        if (n < 60 || maxLag <= minLag + 2) return null
+
+        var maxFlux = 0f
+        for (i in 0 until n) {
+            if (flux[i] > maxFlux) maxFlux = flux[i]
+        }
+        if (maxFlux <= 0.01f) return null
+
+        val peakThresh = max(0.015f, maxFlux * 0.12f)
+        var peakCount = 0
+        var lastPeakFrame = -3
+        for (i in 1 until n - 1) {
+            val cur = flux[i]
+            if (cur >= peakThresh && cur >= flux[i - 1] && cur >= flux[i + 1] && (i - lastPeakFrame) >= 2) {
+                peakCount++
+                lastPeakFrame = i
+            }
+        }
+        if (peakCount < 6) return null
+
+        // Light 3-tap smoothing before ACF prevents +-1 frame timing jitter from splitting sharp peaks
+        val smoothed = FloatArray(n)
+        for (i in 0 until n) {
+            val prev = if (i > 0) flux[i - 1] else 0f
+            val next = if (i + 1 < n) flux[i + 1] else 0f
+            smoothed[i] = 0.25f * prev + 0.50f * flux[i] + 0.25f * next
+        }
+
+        var sumMean = 0.0
+        for (v in smoothed) sumMean += v
+        val mean = (sumMean / n).toFloat()
+        val centered = FloatArray(n) { i -> smoothed[i] - mean }
+
+        val rawAcf = FloatArray(maxLag + 2)
+        val startCheckLag = (minLag - 1).coerceAtLeast(1)
+        val endCheckLag = (maxLag + 1).coerceAtMost(n - 1)
+        for (lag in startCheckLag..endCheckLag) {
+            var sum = 0.0
+            val limit = n - lag
+            for (i in 0 until limit) {
+                sum += (centered[i] * centered[i + lag]).toDouble()
+            }
+            rawAcf[lag] = (sum / limit).toFloat()
+        }
+
+        fun priorForLag(lag: Int): Float {
+            val candBpm = 60f / (lag * frameSec)
+            val octavesFrom120 = ln((candBpm / 120f).toDouble()) / ln(2.0)
+            return exp(-0.5 * (octavesFrom120 / 0.85).pow(2)).toFloat()
+        }
+
+        var bestLag = minLag
+        var bestScore = Float.NEGATIVE_INFINITY
+        var posSum = 0.0
+        for (lag in minLag..maxLag) {
+            val pos = max(0f, rawAcf[lag])
+            posSum += pos
+            val score = pos * priorForLag(lag)
+            if (score > bestScore) {
+                bestScore = score
+                bestLag = lag
+            }
+        }
+
+        val meanScore = (posSum / (maxLag - minLag + 1)).toFloat()
+        if (meanScore <= 1e-7f || rawAcf[bestLag] <= 0f) return null
+
+        // Octave check: prefer double-tempo subdivision if nearly as strong so 120 BPM won't collapse to 60/75 BPM
+        val halfBase = bestLag / 2
+        if (halfBase in minLag..maxLag) {
+            var bestHalfLag = halfBase
+            var bestHalfAcf = rawAcf[halfBase]
+            for (cand in (halfBase - 1).coerceAtLeast(minLag)..(halfBase + 1).coerceAtMost(maxLag)) {
+                if (rawAcf[cand] > bestHalfAcf) {
+                    bestHalfAcf = rawAcf[cand]
+                    bestHalfLag = cand
+                }
+            }
+            if (bestHalfAcf >= 0.78f * rawAcf[bestLag]) {
+                bestLag = bestHalfLag
+            }
+        }
+
+        val confidence = max(0f, rawAcf[bestLag]) / meanScore
+        if (confidence < MIN_TEMPO_CONFIDENCE) return null
+
+        val refinedLag = if (bestLag - 1 >= startCheckLag && bestLag + 1 <= endCheckLag) {
+            val valL = rawAcf[bestLag - 1]
+            val valC = rawAcf[bestLag]
+            val valR = rawAcf[bestLag + 1]
+            val denom = valL - 2f * valC + valR
+            if (denom < -1e-9f) {
+                val delta = (0.5f * (valL - valR) / denom).coerceIn(-0.5f, 0.5f)
+                bestLag + delta
+            } else {
+                bestLag.toFloat()
+            }
+        } else {
+            bestLag.toFloat()
+        }
+
+        val bpm = (60f / (refinedLag * frameSec)).coerceIn(70f, 180f)
+        val periodFrames = 60f / (bpm * frameSec)
+
+        // Circular weighted mean for phase estimation
+        val twoPiOverPeriod = (2.0 * PI) / periodFrames
+        var cosSum = 0.0
+        var sinSum = 0.0
+        for (i in 0 until n) {
+            val w = flux[i].toDouble()
+            if (w <= 0.0) continue
+            val angle = twoPiOverPeriod * i
+            cosSum += w * cos(angle)
+            sinSum += w * sin(angle)
+        }
+        val rawPhase = atan2(sinSum, cosSum) * periodFrames / (2.0 * PI)
+        val phaseFrames = (((rawPhase % periodFrames) + periodFrames) % periodFrames).toFloat()
+
+        return TempoEstimate(
+            bpm = bpm,
+            periodFrames = periodFrames,
+            phaseFrames = phaseFrames,
+            confidence = confidence,
+        )
+    }
+
+    internal fun estimateTempoFromBandEnergies(
+        bass: List<Float>,
+        mid: List<Float>,
+        high: List<Float>,
+        frameMs: Int = FRAME_MS,
+    ): TempoEstimate? {
+        val n = minOf(bass.size, mid.size, high.size)
+        if (n < 60) return null
+        val flux = computeOnsetFlux(bass, mid, high)
+        return estimateTempoAndPhase(flux, frameMs)
+    }
+
+    internal fun clampAnalyzedDurationSec(
+        totalDecodedSamples: Long,
+        sampleRate: Int,
+        durationUs: Long,
+    ): Float {
+        val safeSampleRate = sampleRate.coerceAtLeast(1)
+        val actualDurationSec = (totalDecodedSamples.toFloat() / safeSampleRate)
+            .coerceAtLeast(if (durationUs > 0) durationUs / 1_000_000f else 1f)
+        return minOf(actualDurationSec, MAX_ANALYZE_SEC)
+    }
+
+    internal fun buildAnalyzedBeatmapFromEnergies(
+        totalDecodedSamples: Long,
+        sampleRate: Int,
+        durationUs: Long,
+        bass: List<Float>,
+        mid: List<Float>,
+        high: List<Float>,
+        difficulty: Difficulty,
+        frameMs: Int = FRAME_MS,
+        baseSpeed: Float = ChartGenerator.defaultAudioBaseSpeed(difficulty),
+    ): AnalyzedBeatmap {
+        val chartDurationSec = clampAnalyzedDurationSec(
+            totalDecodedSamples = totalDecodedSamples,
+            sampleRate = sampleRate,
+            durationUs = durationUs,
+        )
+        val notes = extractNotesFromBandEnergies(
+            bass = bass,
+            mid = mid,
+            high = high,
+            difficulty = difficulty,
+            durationSec = chartDurationSec,
+            frameMs = frameMs,
+            baseSpeed = baseSpeed,
+        )
+        return AnalyzedBeatmap(durationSec = chartDurationSec, notes = notes)
+    }
+
+    /**
+     * Pure-Kotlin beatmap extraction seam from 3-band per-frame RMS energies.
+     * Can be unit-tested on JVM without Android MediaExtractor/MediaCodec.
+     */
+    fun extractNotesFromBandEnergies(
+        bass: List<Float>,
+        mid: List<Float>,
+        high: List<Float>,
+        difficulty: Difficulty,
+        durationSec: Float,
+        frameMs: Int = FRAME_MS,
+        baseSpeed: Float = ChartGenerator.defaultAudioBaseSpeed(difficulty),
+    ): List<TimedBeatNote> {
+        val safeFrameMs = frameMs.coerceAtLeast(1)
+        val frameSec = safeFrameMs / 1000f
+        val clampedDurationSec = if (durationSec.isFinite()) {
+            durationSec.coerceIn(0f, MAX_ANALYZE_SEC)
+        } else {
+            0f
+        }
+        val rawN = minOf(bass.size, mid.size, high.size)
+        val n = if (durationSec.isFinite() && durationSec > MAX_ANALYZE_SEC) {
+            minOf(rawN, (MAX_ANALYZE_SEC / frameSec).toInt())
+        } else {
+            rawN
+        }
+        if (n < 10) return emptyList()
+
+        val boundedBass = if (n == bass.size) bass else bass.subList(0, n)
+        val boundedMid = if (n == mid.size) mid else mid.subList(0, n)
+        val boundedHigh = if (n == high.size) high else high.subList(0, n)
+
+        var maxEnergy = 0.0001f
+        for (i in 0 until n) {
+            val e = boundedBass[i] + boundedMid[i] + boundedHigh[i]
+            if (e > maxEnergy) maxEnergy = e
+        }
+
+        val flux = computeOnsetFlux(boundedBass, boundedMid, boundedHigh)
 
         val halfWin = (500 / safeFrameMs).coerceAtLeast(10)
         val sensitivity = when (difficulty) {
@@ -390,9 +646,7 @@ object AudioBeatAnalyzer {
         val prefixSum = FloatArray(n + 1)
         for (i in 0 until n) prefixSum[i + 1] = prefixSum[i] + flux[i]
 
-        val rawPeaks = ArrayList<Int>(n / 10)
-        var lastPeak = -minGapFrames
-
+        val candidates = ArrayList<CandidatePeak>(n / 8)
         for (i in startFrame until n - 2) {
             val cur = flux[i]
             if (cur <= noiseFloor) continue
@@ -403,32 +657,126 @@ object AudioBeatAnalyzer {
             val localMean = (prefixSum[winEnd] - prefixSum[winStart]) / (winEnd - winStart)
             val threshold = localMean * sensitivity + noiseFloor
 
-            if (cur >= threshold && (i - lastPeak) >= minGapFrames) {
-                rawPeaks.add(i)
-                lastPeak = i
+            if (cur >= threshold) {
+                if (candidates.isNotEmpty() && i - candidates.last().frame <= 2) {
+                    if (cur > flux[candidates.last().frame]) {
+                        candidates[candidates.lastIndex] = CandidatePeak(i, threshold)
+                    }
+                } else {
+                    candidates.add(CandidatePeak(i, threshold))
+                }
+            }
+        }
+
+        val tempo = estimateTempoAndPhase(flux, safeFrameMs)
+        var selectedPeaks = ArrayList<SelectedPeak>(candidates.size)
+
+        if (tempo != null && candidates.size >= 8) {
+            val beatSec = 60f / tempo.bpm
+            val phaseSec = tempo.phaseFrames * frameSec
+            val step2 = beatSec * 0.5f
+            val step4 = beatSec * 0.25f
+            val minGapSec = (minGapFrames * frameSec - 0.002f).coerceAtLeast(0.01f)
+            val maxValidTime = (clampedDurationSec - 0.04f).coerceAtLeast(0.05f)
+
+            val quantized = ArrayList<SelectedPeak>(candidates.size)
+            for (cand in candidates) {
+                val rawTimeSec = cand.frame * frameSec
+                val fluxVal = flux[cand.frame]
+
+                val k2 = ((rawTimeSec - phaseSec) / step2).roundToInt()
+                val grid2 = phaseSec + k2 * step2
+                val dist2 = abs(rawTimeSec - grid2)
+
+                val k4 = ((rawTimeSec - phaseSec) / step4).roundToInt()
+                val grid4 = phaseSec + k4 * step4
+                val dist4 = abs(rawTimeSec - grid4)
+
+                when (difficulty) {
+                    Difficulty.EASY -> {
+                        if (dist2 <= QUANTIZE_TOLERANCE_SEC && grid2 in 0.04f..maxValidTime) {
+                            quantized.add(SelectedPeak(cand.frame, grid2, fluxVal))
+                        }
+                    }
+                    Difficulty.MEDIUM, Difficulty.ENDLESS -> {
+                        if (dist2 <= QUANTIZE_TOLERANCE_SEC && grid2 in 0.04f..maxValidTime) {
+                            quantized.add(SelectedPeak(cand.frame, grid2, fluxVal))
+                        } else if (dist4 <= QUANTIZE_TOLERANCE_SEC &&
+                            fluxVal >= cand.threshold * 1.15f &&
+                            grid4 in 0.04f..maxValidTime
+                        ) {
+                            quantized.add(SelectedPeak(cand.frame, grid4, fluxVal))
+                        }
+                    }
+                    Difficulty.HARD -> {
+                        if (dist4 <= QUANTIZE_TOLERANCE_SEC && grid4 in 0.04f..maxValidTime) {
+                            quantized.add(SelectedPeak(cand.frame, grid4, fluxVal))
+                        } else {
+                            quantized.add(SelectedPeak(cand.frame, rawTimeSec, fluxVal))
+                        }
+                    }
+                }
+            }
+
+            if (quantized.size >= 8) {
+                quantized.sortWith(compareBy<SelectedPeak> { it.timeSec }.thenByDescending { it.fluxValue })
+                val deduped = ArrayList<SelectedPeak>(quantized.size)
+                for (peak in quantized) {
+                    if (deduped.isEmpty()) {
+                        deduped.add(peak)
+                        continue
+                    }
+                    val prev = deduped.last()
+                    val gap = peak.timeSec - prev.timeSec
+                    val frameGap = abs(peak.frame - prev.frame)
+                    if (gap < 0.002f) {
+                        continue
+                    }
+                    if (gap < minGapSec || frameGap < minGapFrames) {
+                        if (peak.fluxValue > prev.fluxValue * 1.10f) {
+                            deduped[deduped.lastIndex] = peak
+                        }
+                        continue
+                    }
+                    deduped.add(peak)
+                }
+                if (deduped.size >= 8) {
+                    selectedPeaks = deduped
+                }
+            }
+        }
+
+        // Unquantized greedy fallback if tempo could not be locked or too few quantized notes remained
+        if (selectedPeaks.isEmpty()) {
+            var lastPeak = -minGapFrames
+            for (cand in candidates) {
+                if (cand.frame - lastPeak >= minGapFrames) {
+                    selectedPeaks.add(SelectedPeak(cand.frame, cand.frame * frameSec, flux[cand.frame]))
+                    lastPeak = cand.frame
+                }
             }
         }
 
         // Quiet/ambient fallback grid so low-dynamic audio still yields playable notes
-        if (rawPeaks.size < 8 && durationSec > 3f) {
+        if (selectedPeaks.size < 8 && clampedDurationSec > 3f) {
             val stepFrames = (minGapFrames * 2).coerceAtLeast(18)
             var f = startFrame
             while (f < n - 10) {
-                val totalE = bass[f] + mid[f] + high[f]
-                if (totalE / maxEnergy > 0.08f && rawPeaks.none { abs(it - f) < minGapFrames }) {
-                    rawPeaks.add(f)
+                val totalE = boundedBass[f] + boundedMid[f] + boundedHigh[f]
+                if (totalE / maxEnergy > 0.08f && selectedPeaks.none { abs(it.frame - f) < minGapFrames }) {
+                    selectedPeaks.add(SelectedPeak(f, f * frameSec, flux[f]))
                 }
                 f += stepFrames
             }
-            rawPeaks.sort()
+            selectedPeaks.sortBy { it.frame }
         }
 
-        if (rawPeaks.isEmpty()) return emptyList()
+        if (selectedPeaks.isEmpty()) return emptyList()
 
         // Adaptive quantile lane mapping based on spectral brightness
-        val brightness = FloatArray(rawPeaks.size)
-        for (pIdx in rawPeaks.indices) {
-            val frame = rawPeaks[pIdx]
+        val brightness = FloatArray(selectedPeaks.size)
+        for (pIdx in selectedPeaks.indices) {
+            val frame = selectedPeaks[pIdx].frame
             val totalE = bass[frame] + mid[frame] + high[frame] + 0.0001f
             brightness[pIdx] = (mid[frame] + high[frame]) / totalE
         }
@@ -438,7 +786,7 @@ object AudioBeatAnalyzer {
         val q75 = sortedBright[(sortedBright.size * 0.75f).toInt().coerceIn(0, sortedBright.lastIndex)]
         val hasBrightSpread = (q75 - q25) >= 0.008f
 
-        val preferredLanes = IntArray(rawPeaks.size) { pIdx ->
+        val preferredLanes = IntArray(selectedPeaks.size) { pIdx ->
             if (!hasBrightSpread) {
                 pIdx % 4
             } else {
@@ -452,16 +800,17 @@ object AudioBeatAnalyzer {
             }
         }
 
-        val rawNotes = ArrayList<TimedBeatNote>(rawPeaks.size)
-        val absorbed = BooleanArray(rawPeaks.size)
+        val rawNotes = ArrayList<TimedBeatNote>(selectedPeaks.size)
+        val absorbed = BooleanArray(selectedPeaks.size)
         val maxHoldCheckFrames = (1.40f / frameSec).toInt().coerceAtLeast(20)
         val minInnerTapGapSec = maxOf(0.24f, minGapFrames * frameSec)
 
-        for (pIdx in rawPeaks.indices) {
+        for (pIdx in selectedPeaks.indices) {
             if (absorbed[pIdx]) continue
 
-            val frame = rawPeaks[pIdx]
-            val timeSec = frame * frameSec
+            val peak = selectedPeaks[pIdx]
+            val frame = peak.frame
+            val timeSec = peak.timeSec
             val onsetEnergy = (bass[frame] + mid[frame] + high[frame]).coerceAtLeast(0.001f)
 
             var sustainedFrames = 0
@@ -476,16 +825,17 @@ object AudioBeatAnalyzer {
             }
 
             var candidateHoldEnd = (timeSec + sustainedFrames * frameSec)
-                .coerceAtMost(durationSec - 0.12f)
+                .coerceAtMost(clampedDurationSec - 0.12f)
             var holdDuration = candidateHoldEnd - timeSec
 
             if (holdDuration >= 0.40f) {
                 val innerAccIndices = ArrayList<Int>(3)
                 var lastAccTime = timeSec
 
-                for (qIdx in (pIdx + 1) until rawPeaks.size) {
-                    val qFrame = rawPeaks[qIdx]
-                    val qTime = qFrame * frameSec
+                for (qIdx in (pIdx + 1) until selectedPeaks.size) {
+                    val qPeak = selectedPeaks[qIdx]
+                    val qFrame = qPeak.frame
+                    val qTime = qPeak.timeSec
                     if (qTime >= candidateHoldEnd) break
 
                     if (qTime - timeSec < 0.26f) {
@@ -512,7 +862,7 @@ object AudioBeatAnalyzer {
                 holdDuration = (candidateHoldEnd - timeSec).coerceAtMost(0.90f)
                 val clampedHoldEnd = timeSec + holdDuration
                 // Filter out any absorbed taps that ended up outside the clamped hold window
-                val validAcc = innerAccIndices.filter { rawPeaks[it] * frameSec <= clampedHoldEnd - 0.16f }
+                val validAcc = innerAccIndices.filter { selectedPeaks[it].timeSec <= clampedHoldEnd - 0.16f }
 
                 if (holdDuration >= 0.40f) {
                     rawNotes.add(
@@ -526,7 +876,7 @@ object AudioBeatAnalyzer {
                         absorbed[qIdx] = true
                         rawNotes.add(
                             TimedBeatNote(
-                                timeSec = rawPeaks[qIdx] * frameSec,
+                                timeSec = selectedPeaks[qIdx].timeSec,
                                 durationSec = 0f,
                                 lane = preferredLanes[qIdx],
                                 isAccompaniment = true,

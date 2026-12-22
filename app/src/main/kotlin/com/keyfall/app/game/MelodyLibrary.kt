@@ -1,5 +1,6 @@
 package com.keyfall.app.game
 
+import androidx.compose.runtime.Immutable
 import com.keyfall.app.audio.TimedBeatNote
 
 /**
@@ -7,6 +8,7 @@ import com.keyfall.app.audio.TimedBeatNote
  * @param midiNote MIDI note number (60 = C4, 69 = A4).
  * @param beats Relative length; >= 1.6f renders as a hold (long) tile.
  */
+@Immutable
 data class MelodyNote(
     val midiNote: Int,
     val beats: Float = 1.0f,
@@ -21,6 +23,7 @@ enum class Difficulty(val label: String) {
     ENDLESS("Бесконечный"),
 }
 
+@Immutable
 data class Track(
     val id: String,
     val title: String,

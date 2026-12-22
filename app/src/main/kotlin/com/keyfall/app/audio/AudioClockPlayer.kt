@@ -3,11 +3,37 @@ package com.keyfall.app.audio
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import android.os.SystemClock
+import com.keyfall.app.util.AppLog
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * Pure-JVM drift correction helper for audio-clock synchronization.
+ * Within [hardSnapThresholdSec], applies bounded slew toward [actualPosSec];
+ * beyond [hardSnapThresholdSec], hard-snaps directly to [actualPosSec] to recover from
+ * decoder stalls or background jumps.
+ */
+internal fun computeNextSmoothAudioTimeSec(
+    currentSmoothSec: Float,
+    dt: Float,
+    appliedSpeed: Float,
+    actualPosSec: Float?,
+    maxCorrectionPerFrameSec: Float = 0.015f,
+    hardSnapThresholdSec: Float = 1.2f,
+): Float {
+    val nextSmooth = currentSmoothSec + dt * appliedSpeed
+    if (actualPosSec == null || actualPosSec < 0f) return nextSmooth
+    val drift = actualPosSec - nextSmooth
+    return if (abs(drift) <= hardSnapThresholdSec) {
+        nextSmooth + (drift * 0.18f).coerceIn(-maxCorrectionPerFrameSec, maxCorrectionPerFrameSec)
+    } else {
+        actualPosSec
+    }
+}
 
 /**
  * Smooth, jitter-free MediaPlayer wrapper for audio-clock synchronized rhythm gameplay.
@@ -18,12 +44,14 @@ import kotlin.math.roundToInt
 class AudioClockPlayer : AudioClockController {
 
     companion object {
+        private const val TAG = "AudioClockPlayer"
         private const val MIN_SPEED = 0.8f
         private const val MAX_SPEED = 1.85f
         private const val SPEED_UPDATE_MIN_DELTA = 0.05f
         private const val SPEED_UPDATE_MIN_INTERVAL_MS = 4000L
         private const val SPEED_CHANGE_GUARD_MS = 450L
         private const val MAX_DRIFT_CORRECTION_PER_FRAME_SEC = 0.015f
+        private const val HARD_SNAP_THRESHOLD_SEC = 1.2f
     }
 
     private val stateLock = Any()
@@ -39,7 +67,7 @@ class AudioClockPlayer : AudioClockController {
 
     private var playbackSpeed = 1.0f
     private var appliedAudioSpeed = 1.0f
-    private var lastSpeedUpdateMs = 0L
+    private var lastSpeedUpdateMs = -SPEED_UPDATE_MIN_INTERVAL_MS
     private var speedChangeGuardUntilMs = 0L
 
     private var pendingStartAfterPrepare = false
@@ -51,12 +79,19 @@ class AudioClockPlayer : AudioClockController {
     private var standbyRequestId = 0L
 
     @Volatile
+    private var errorListener: ((String) -> Unit)? = null
+
+    @Volatile
     override var isPlaying: Boolean = false
         private set
 
     @Volatile
     override var hasCompleted: Boolean = false
         private set
+
+    override fun setErrorListener(listener: ((String) -> Unit)?) {
+        errorListener = listener
+    }
 
     override fun prepare(filePath: String, muted: Boolean) {
         val gen = generation.incrementAndGet()
@@ -80,6 +115,8 @@ class AudioClockPlayer : AudioClockController {
             smoothTimeSec = 0f
             playbackSpeed = 1.0f
             appliedAudioSpeed = 1.0f
+            lastSpeedUpdateMs = -SPEED_UPDATE_MIN_INTERVAL_MS
+            speedChangeGuardUntilMs = 0L
             pendingStartAfterPrepare = false
             pendingStartSpeed = 1.0f
         }
@@ -102,12 +139,18 @@ class AudioClockPlayer : AudioClockController {
                     }
                 }
             }
-            mp.setOnErrorListener { erroredMp, _, _ ->
+            mp.setOnErrorListener { erroredMp, what, extra ->
+                var notifyError = false
                 synchronized(stateLock) {
                     if (mediaPlayer === erroredMp) {
                         isPlaying = false
                         isPrepared = false
+                        notifyError = true
                     }
+                }
+                AppLog.w(TAG, "Primary MediaPlayer error: what=$what, extra=$extra")
+                if (notifyError) {
+                    errorListener?.invoke("Ошибка воспроизведения аудио ($what/$extra)")
                 }
                 true
             }
@@ -122,7 +165,8 @@ class AudioClockPlayer : AudioClockController {
                     val vol = if (muted) 0f else 1f
                     try {
                         preparedMp.setVolume(vol, vol)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "Failed to set volume on prepared MediaPlayer", e)
                     }
                     isPrepared = true
                     if (pendingStartAfterPrepare) {
@@ -144,7 +188,8 @@ class AudioClockPlayer : AudioClockController {
                 mediaPlayer = mp
             }
             mp.prepareAsync()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to prepare primary MediaPlayer for $filePath", e)
             synchronized(stateLock) {
                 if (mediaPlayer === mp) {
                     mediaPlayer = null
@@ -152,6 +197,7 @@ class AudioClockPlayer : AudioClockController {
                 }
             }
             releasePlayerAsync(mp)
+            errorListener?.invoke("Не удалось загрузить аудиофайл")
         }
     }
 
@@ -191,28 +237,32 @@ class AudioClockPlayer : AudioClockController {
                 try {
                     mp.playbackParams = PlaybackParams().setSpeed(clampedSpeed)
                     effectiveSpeed = clampedSpeed
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Device rejected playback speed $clampedSpeed on start", e)
                     effectiveSpeed = 1.0f
                 }
             }
+            val nowMs = SystemClock.elapsedRealtime()
             synchronized(stateLock) {
                 playbackSpeed = effectiveSpeed
                 appliedAudioSpeed = effectiveSpeed
-                lastSpeedUpdateMs = System.currentTimeMillis()
+                lastSpeedUpdateMs = nowMs
                 isPlaying = true
                 hasCompleted = false
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to start MediaPlayer", e)
             synchronized(stateLock) {
                 isPlaying = false
             }
+            errorListener?.invoke("Не удалось запустить воспроизведение аудио")
         }
     }
 
     override fun setPlaybackSpeed(speed: Float) {
         val clamped = clampSpeed(speed)
         val quantized = (clamped * 100f).roundToInt() / 100f
-        val nowMs = System.currentTimeMillis()
+        val nowMs = SystemClock.elapsedRealtime()
         val mp: MediaPlayer?
 
         synchronized(stateLock) {
@@ -232,8 +282,8 @@ class AudioClockPlayer : AudioClockController {
                     speedChangeGuardUntilMs = nowMs + SPEED_CHANGE_GUARD_MS
                 }
             }
-        } catch (_: Exception) {
-            // Keep existing appliedAudioSpeed / playbackSpeed if device rejects rate change
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to update playback speed to $quantized", e)
         }
     }
 
@@ -274,12 +324,18 @@ class AudioClockPlayer : AudioClockController {
                             }
                         }
                     }
-                    mp.setOnErrorListener { erroredMp, _, _ ->
+                    mp.setOnErrorListener { erroredMp, what, extra ->
+                        var notifyError = false
                         synchronized(stateLock) {
                             if (mediaPlayer === erroredMp) {
                                 isPlaying = false
                                 isPrepared = false
+                                notifyError = true
                             }
+                        }
+                        AppLog.w(TAG, "Standby/promoted MediaPlayer error: what=$what, extra=$extra")
+                        if (notifyError) {
+                            errorListener?.invoke("Ошибка воспроизведения аудио ($what/$extra)")
                         }
                         true
                     }
@@ -299,12 +355,13 @@ class AudioClockPlayer : AudioClockController {
                     if (!accepted) {
                         safeStopAndRelease(mp)
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Standby MediaPlayer preparation failed for $filePath", e)
                     safeStopAndRelease(mp)
                 }
             }
-        } catch (_: Exception) {
-            // Executor shut down concurrently during release(); safe to ignore
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Standby prepare scheduling skipped (executor shut down)", e)
         }
     }
 
@@ -366,7 +423,8 @@ class AudioClockPlayer : AudioClockController {
         }
         try {
             mp?.pause()
-        } catch (_: IllegalStateException) {
+        } catch (e: IllegalStateException) {
+            AppLog.w(TAG, "MediaPlayer pause failed", e)
         }
     }
 
@@ -375,7 +433,12 @@ class AudioClockPlayer : AudioClockController {
         val speedToApply: Float
         synchronized(stateLock) {
             mp = mediaPlayer
-            if (mp == null || !isPrepared || isPlaying || hasCompleted) return
+            if (mp == null || isPlaying || hasCompleted) return
+            if (!isPrepared) {
+                pendingStartAfterPrepare = true
+                pendingStartSpeed = playbackSpeed
+                return
+            }
             speedToApply = playbackSpeed
         }
         try {
@@ -385,17 +448,30 @@ class AudioClockPlayer : AudioClockController {
                 try {
                     mp.playbackParams = PlaybackParams().setSpeed(speedToApply)
                     effectiveSpeed = speedToApply
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Device rejected playback speed $speedToApply on resume", e)
                     effectiveSpeed = 1.0f
                 }
             }
+            val posMs = try {
+                mp.currentPosition
+            } catch (e: IllegalStateException) {
+                AppLog.w(TAG, "Failed to read MediaPlayer position on resume", e)
+                -1
+            }
+            val nowMs = SystemClock.elapsedRealtime()
             synchronized(stateLock) {
                 playbackSpeed = effectiveSpeed
                 appliedAudioSpeed = effectiveSpeed
-                lastSpeedUpdateMs = System.currentTimeMillis()
+                lastSpeedUpdateMs = nowMs
+                if (posMs >= 0) {
+                    smoothTimeSec = posMs / 1000f
+                }
                 isPlaying = true
             }
-        } catch (_: IllegalStateException) {
+        } catch (e: IllegalStateException) {
+            AppLog.w(TAG, "MediaPlayer resume failed", e)
+            errorListener?.invoke("Не удалось возобновить воспроизведение аудио")
         }
     }
 
@@ -419,6 +495,7 @@ class AudioClockPlayer : AudioClockController {
 
     override fun pollSmoothTimeSec(dt: Float): Float {
         val mp: MediaPlayer?
+        val baseSmooth: Float
         val speed: Float
         val guardUntilMs: Long
         synchronized(stateLock) {
@@ -428,31 +505,30 @@ class AudioClockPlayer : AudioClockController {
             }
             mp = mediaPlayer
             if (mp == null || !isPrepared || !isPlaying) return smoothTimeSec
+            baseSmooth = smoothTimeSec
             speed = appliedAudioSpeed
             guardUntilMs = speedChangeGuardUntilMs
         }
 
-        var nextSmooth = smoothTimeSec + dt * speed
-        val nowMs = System.currentTimeMillis()
-        if (nowMs >= guardUntilMs) {
-            val actualSec = try {
+        val nowMs = SystemClock.elapsedRealtime()
+        val actualPosSec: Float? = if (nowMs >= guardUntilMs) {
+            try {
                 mp!!.currentPosition / 1000f
-            } catch (_: IllegalStateException) {
-                nextSmooth
+            } catch (e: IllegalStateException) {
+                AppLog.w(TAG, "Failed to poll MediaPlayer.currentPosition", e)
+                null
             }
-            if (actualSec >= 0f) {
-                val drift = actualSec - nextSmooth
-                // Never hard-snap on transient MediaPlayer.currentPosition glitches (e.g. after playbackParams);
-                // smoothly slew within a strict per-frame ceiling so tiles can never teleport.
-                if (abs(drift) <= 1.2f) {
-                    val correction = (drift * 0.18f).coerceIn(
-                        -MAX_DRIFT_CORRECTION_PER_FRAME_SEC,
-                        MAX_DRIFT_CORRECTION_PER_FRAME_SEC,
-                    )
-                    nextSmooth += correction
-                }
-            }
+        } else {
+            null
         }
+        val nextSmooth = computeNextSmoothAudioTimeSec(
+            currentSmoothSec = baseSmooth,
+            dt = dt,
+            appliedSpeed = speed,
+            actualPosSec = actualPosSec,
+            maxCorrectionPerFrameSec = MAX_DRIFT_CORRECTION_PER_FRAME_SEC,
+            hardSnapThresholdSec = HARD_SNAP_THRESHOLD_SEC,
+        )
         synchronized(stateLock) {
             if (!hasCompleted && isPlaying) {
                 smoothTimeSec = nextSmooth
@@ -486,14 +562,16 @@ class AudioClockPlayer : AudioClockController {
                 if (oldPrimary != null) {
                     try {
                         targetExec.execute { safeStopAndRelease(oldPrimary) }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "Primary MediaPlayer async release rejected, releasing inline", e)
                         safeStopAndRelease(oldPrimary)
                     }
                 }
                 if (oldStandby != null) {
                     try {
                         targetExec.execute { safeStopAndRelease(oldStandby) }
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "Standby MediaPlayer async release rejected, releasing inline", e)
                         safeStopAndRelease(oldStandby)
                     }
                 }
@@ -535,7 +613,8 @@ class AudioClockPlayer : AudioClockController {
             getOrCreateExecutor().execute {
                 safeStopAndRelease(mp)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Async MediaPlayer release fallback to inline", e)
             safeStopAndRelease(mp)
         }
     }
@@ -543,11 +622,13 @@ class AudioClockPlayer : AudioClockController {
     private fun safeStopAndRelease(mp: MediaPlayer) {
         try {
             if (mp.isPlaying) mp.stop()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "MediaPlayer stop failed during release", e)
         }
         try {
             mp.release()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "MediaPlayer release failed", e)
         }
     }
 }

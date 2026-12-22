@@ -1,32 +1,106 @@
 package com.keyfall.app.data
 
 import android.content.Context
+import androidx.compose.runtime.Immutable
 import com.keyfall.app.game.Track
+import com.keyfall.app.util.AppLog
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 
+@Immutable
+@Serializable
 data class CustomPlaylist(
     val id: String,
     val name: String,
-    val trackIds: List<String>,
+    val trackIds: List<String> = emptyList(),
     val createdAtMs: Long = System.currentTimeMillis(),
 )
 
+@Serializable
+data class PlaylistIndexEnvelope(
+    val version: Int = PlaylistStore.CURRENT_INDEX_VERSION,
+    val playlists: List<CustomPlaylist> = emptyList(),
+)
+
 /**
- * Pure-Kotlin JSON persistence for custom track playlists.
+ * Pure-Kotlin atomic JSON persistence for custom track playlists.
  * Uses zero Android (`android.*`) or `org.json` dependencies so JVM unit tests run directly.
  */
 class PlaylistStore(private val storageFile: File) {
 
+    companion object {
+        const val CURRENT_INDEX_VERSION = 1
+        private const val TAG = "PlaylistStore"
+    }
+
+    sealed interface LoadResult {
+        data class Ok(val playlists: List<CustomPlaylist>) : LoadResult
+        data class Corrupted(val backup: File) : LoadResult
+    }
+
     private val lock = Any()
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun loadOutcome(): LoadResult = synchronized(lock) {
+        if (!storageFile.exists()) return@synchronized LoadResult.Ok(emptyList())
+
+        val raw = try {
+            storageFile.readText(Charsets.UTF_8)
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to read playlists index ${storageFile.absolutePath}", e)
+            val backup = quarantineCorruptFileLocked()
+            return@synchronized LoadResult.Corrupted(backup)
+        }
+
+        if (raw.isBlank()) return@synchronized LoadResult.Ok(emptyList())
+
+        return@synchronized try {
+            val element = json.parseToJsonElement(raw)
+            val decoded = when (element) {
+                is JsonArray -> {
+                    element.map { item ->
+                        json.decodeFromJsonElement(CustomPlaylist.serializer(), item)
+                    }
+                }
+                is JsonObject -> {
+                    validateEnvelopeObject(element)
+                    json.decodeFromJsonElement(PlaylistIndexEnvelope.serializer(), element).playlists
+                }
+                else -> throw IllegalArgumentException("Unexpected root JSON type for playlists index")
+            }
+            val sanitized = decoded
+                .filter { it.id.isNotBlank() }
+                .map { playlist ->
+                    playlist.copy(
+                        name = playlist.name.ifBlank { "Плейлист" },
+                        trackIds = playlist.trackIds.filter { it.isNotBlank() },
+                    )
+                }
+            LoadResult.Ok(sanitized)
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Corrupted playlists index detected; quarantining ${storageFile.name}", e)
+            val backup = quarantineCorruptFileLocked()
+            LoadResult.Corrupted(backup)
+        }
+    }
 
     fun loadAll(): List<CustomPlaylist> = synchronized(lock) {
-        if (!storageFile.exists()) return emptyList()
-        return try {
-            val raw = storageFile.readText()
-            if (raw.isBlank()) emptyList() else PlaylistJsonCodec.decodeList(raw)
-        } catch (_: Exception) {
-            emptyList()
+        when (val result = loadOutcome()) {
+            is LoadResult.Ok -> result.playlists
+            is LoadResult.Corrupted -> emptyList()
         }
     }
 
@@ -87,15 +161,83 @@ class PlaylistStore(private val storageFile: File) {
         return playlist.trackIds.mapNotNull { tracksById[it] }
     }
 
+    private fun validateEnvelopeObject(obj: JsonObject) {
+        if ("playlists" !in obj || obj["playlists"] !is JsonArray) {
+            throw IllegalArgumentException("Missing or non-array 'playlists' key in PlaylistIndexEnvelope")
+        }
+        if ("version" in obj) {
+            val versionEl = obj["version"] as? JsonPrimitive
+                ?: throw IllegalArgumentException("Non-primitive 'version' in PlaylistIndexEnvelope")
+            val version = versionEl.intOrNull
+            if (versionEl.isString || version == null || version < 1) {
+                throw IllegalArgumentException("Invalid 'version' value in PlaylistIndexEnvelope: $versionEl")
+            }
+        }
+    }
+
+    private fun quarantineCorruptFileLocked(): File {
+        val parentDir = storageFile.parentFile ?: File(".")
+        parentDir.mkdirs()
+        val ts = System.currentTimeMillis()
+        var backup = File(parentDir, "${storageFile.name}.corrupt-$ts")
+        var counter = 1
+        while (backup.exists()) {
+            backup = File(parentDir, "${storageFile.name}.corrupt-$ts-$counter")
+            counter++
+        }
+        try {
+            Files.move(
+                storageFile.toPath(),
+                backup.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Files.move failed while quarantining ${storageFile.name}, trying renameTo", e)
+            if (!storageFile.renameTo(backup)) {
+                AppLog.w(TAG, "Failed to quarantine corrupted ${storageFile.name} to ${backup.name}")
+            }
+        }
+        return backup
+    }
+
     private fun saveAllLocked(playlists: List<CustomPlaylist>) {
-        storageFile.parentFile?.mkdirs()
-        storageFile.writeText(PlaylistJsonCodec.encodeList(playlists))
+        val parentDir = storageFile.parentFile ?: File(".")
+        parentDir.mkdirs()
+        val envelope = PlaylistIndexEnvelope(
+            version = CURRENT_INDEX_VERSION,
+            playlists = playlists,
+        )
+        val bytes = json.encodeToString(PlaylistIndexEnvelope.serializer(), envelope)
+            .toByteArray(Charsets.UTF_8)
+        val tmpFile = File(parentDir, "${storageFile.name}.tmp")
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+        try {
+            Files.move(
+                tmpFile.toPath(),
+                storageFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (e: AtomicMoveNotSupportedException) {
+            AppLog.w(TAG, "ATOMIC_MOVE unsupported for ${storageFile.name}; falling back to REPLACE_EXISTING", e)
+            Files.move(
+                tmpFile.toPath(),
+                storageFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
     }
 }
 
 class PlaylistRepository(context: Context) {
 
     private val store = PlaylistStore(File(context.filesDir, "custom_tracks/playlists.json"))
+
+    fun loadOutcome(): PlaylistStore.LoadResult = store.loadOutcome()
 
     fun loadAll(): List<CustomPlaylist> = store.loadAll()
 
@@ -110,234 +252,4 @@ class PlaylistRepository(context: Context) {
 
     fun resolveTracks(playlist: CustomPlaylist, allCustomTracks: List<Track>): List<Track> =
         store.resolveTracks(playlist, allCustomTracks)
-}
-
-private object PlaylistJsonCodec {
-
-    fun encodeList(playlists: List<CustomPlaylist>): String {
-        val sb = StringBuilder(playlists.size * 128 + 8)
-        sb.append('[')
-        playlists.forEachIndexed { idx, playlist ->
-            if (idx > 0) sb.append(',')
-            sb.append('{')
-            sb.append("\"id\":").append(escapeString(playlist.id)).append(',')
-            sb.append("\"name\":").append(escapeString(playlist.name)).append(',')
-            sb.append("\"trackIds\":[")
-            playlist.trackIds.forEachIndexed { tIdx, trackId ->
-                if (tIdx > 0) sb.append(',')
-                sb.append(escapeString(trackId))
-            }
-            sb.append("],")
-            sb.append("\"createdAtMs\":").append(playlist.createdAtMs)
-            sb.append('}')
-        }
-        sb.append(']')
-        return sb.toString()
-    }
-
-    fun decodeList(json: String): List<CustomPlaylist> {
-        val parser = JsonParser(json)
-        val root = parser.parseValue() as? List<*> ?: return emptyList()
-        parser.skipWhitespace()
-        if (!parser.isAtEnd()) {
-            // Ignore trailing whitespace only; malformed trailing tokens return emptyList
-            return emptyList()
-        }
-        val result = ArrayList<CustomPlaylist>(root.size)
-        for (item in root) {
-            val obj = item as? Map<*, *> ?: continue
-            val id = (obj["id"] as? String)?.takeIf { it.isNotBlank() } ?: continue
-            val name = (obj["name"] as? String)?.takeIf { it.isNotBlank() } ?: "Плейлист"
-            val rawTrackIds = obj["trackIds"] as? List<*> ?: emptyList<Any?>()
-            val trackIds = rawTrackIds.mapNotNull { (it as? String)?.takeIf { s -> s.isNotBlank() } }
-            val createdAtMs = (obj["createdAtMs"] as? Number)?.toLong() ?: 0L
-            result.add(
-                CustomPlaylist(
-                    id = id,
-                    name = name,
-                    trackIds = trackIds,
-                    createdAtMs = createdAtMs,
-                )
-            )
-        }
-        return result
-    }
-
-    private fun escapeString(value: String): String {
-        val sb = StringBuilder(value.length + 8)
-        sb.append('"')
-        for (ch in value) {
-            when (ch) {
-                '"' -> sb.append("\\\"")
-                '\\' -> sb.append("\\\\")
-                '\b' -> sb.append("\\b")
-                '\u000C' -> sb.append("\\f")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
-                else -> if (ch.code < 0x20) {
-                    sb.append("\\u")
-                    sb.append(ch.code.toString(16).padStart(4, '0'))
-                } else {
-                    sb.append(ch)
-                }
-            }
-        }
-        sb.append('"')
-        return sb.toString()
-    }
-
-    private class JsonParser(private val input: String) {
-        private var pos = 0
-
-        fun isAtEnd(): Boolean = pos >= input.length
-
-        fun skipWhitespace() {
-            while (pos < input.length) {
-                val c = input[pos]
-                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-                    pos++
-                } else {
-                    break
-                }
-            }
-        }
-
-        fun parseValue(): Any? {
-            skipWhitespace()
-            if (pos >= input.length) throw IllegalArgumentException("Unexpected end of JSON")
-            return when (val ch = input[pos]) {
-                '{' -> parseObject()
-                '[' -> parseArray()
-                '"' -> parseString()
-                't' -> parseLiteral("true", true)
-                'f' -> parseLiteral("false", false)
-                'n' -> parseLiteral("null", null)
-                '-', in '0'..'9' -> parseNumber()
-                else -> throw IllegalArgumentException("Unexpected char '$ch' at $pos")
-            }
-        }
-
-        private fun parseObject(): Map<String, Any?> {
-            expect('{')
-            skipWhitespace()
-            val map = LinkedHashMap<String, Any?>()
-            if (peek('}')) {
-                pos++
-                return map
-            }
-            while (true) {
-                skipWhitespace()
-                if (!peek('"')) throw IllegalArgumentException("Expected object key at $pos")
-                val key = parseString()
-                skipWhitespace()
-                expect(':')
-                val value = parseValue()
-                map[key] = value
-                skipWhitespace()
-                when {
-                    peek(',') -> pos++
-                    peek('}') -> {
-                        pos++
-                        return map
-                    }
-                    else -> throw IllegalArgumentException("Expected ',' or '}' at $pos")
-                }
-            }
-        }
-
-        private fun parseArray(): List<Any?> {
-            expect('[')
-            skipWhitespace()
-            val list = ArrayList<Any?>()
-            if (peek(']')) {
-                pos++
-                return list
-            }
-            while (true) {
-                list.add(parseValue())
-                skipWhitespace()
-                when {
-                    peek(',') -> pos++
-                    peek(']') -> {
-                        pos++
-                        return list
-                    }
-                    else -> throw IllegalArgumentException("Expected ',' or ']' at $pos")
-                }
-            }
-        }
-
-        private fun parseString(): String {
-            expect('"')
-            val sb = StringBuilder()
-            while (pos < input.length) {
-                val ch = input[pos++]
-                when (ch) {
-                    '"' -> return sb.toString()
-                    '\\' -> {
-                        if (pos >= input.length) throw IllegalArgumentException("Unterminated escape")
-                        when (val esc = input[pos++]) {
-                            '"' -> sb.append('"')
-                            '\\' -> sb.append('\\')
-                            '/' -> sb.append('/')
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000C')
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            'u' -> {
-                                if (pos + 4 > input.length) {
-                                    throw IllegalArgumentException("Invalid unicode escape")
-                                }
-                                val hex = input.substring(pos, pos + 4)
-                                pos += 4
-                                sb.append(hex.toInt(16).toChar())
-                            }
-                            else -> throw IllegalArgumentException("Unknown escape \\$esc")
-                        }
-                    }
-                    else -> sb.append(ch)
-                }
-            }
-            throw IllegalArgumentException("Unterminated string")
-        }
-
-        private fun parseNumber(): Number {
-            val start = pos
-            if (peek('-')) pos++
-            while (pos < input.length && input[pos] in '0'..'9') pos++
-            var isFloat = false
-            if (pos < input.length && input[pos] == '.') {
-                isFloat = true
-                pos++
-                while (pos < input.length && input[pos] in '0'..'9') pos++
-            }
-            if (pos < input.length && (input[pos] == 'e' || input[pos] == 'E')) {
-                isFloat = true
-                pos++
-                if (pos < input.length && (input[pos] == '+' || input[pos] == '-')) pos++
-                while (pos < input.length && input[pos] in '0'..'9') pos++
-            }
-            val token = input.substring(start, pos)
-            return if (isFloat) token.toDouble() else token.toLong()
-        }
-
-        private fun parseLiteral(expected: String, result: Any?): Any? {
-            if (!input.startsWith(expected, pos)) {
-                throw IllegalArgumentException("Expected '$expected' at $pos")
-            }
-            pos += expected.length
-            return result
-        }
-
-        private fun peek(ch: Char): Boolean = pos < input.length && input[pos] == ch
-
-        private fun expect(ch: Char) {
-            if (pos >= input.length || input[pos] != ch) {
-                throw IllegalArgumentException("Expected '$ch' at $pos")
-            }
-            pos++
-        }
-    }
 }

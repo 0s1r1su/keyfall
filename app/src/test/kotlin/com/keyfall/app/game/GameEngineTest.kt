@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.random.Random
 
 class GameEngineTest {
 
@@ -23,11 +24,18 @@ class GameEngineTest {
         var currentFilePath: String? = null
         var prepareCount: Int = 0
         var startCount: Int = 0
+        var pauseCount: Int = 0
+        var resumeCount: Int = 0
         var startedSpeed: Float = 1.0f
         val standbyPreparedPaths = mutableListOf<String>()
         var activateStandbyCount: Int = 0
         val speedHistory = mutableListOf<Float>()
         var currentRate: Float = 1.0f
+        private var errorCallback: ((String) -> Unit)? = null
+
+        fun emitError(message: String) {
+            errorCallback?.invoke(message)
+        }
 
         override fun prepare(filePath: String, muted: Boolean) {
             prepareCount++
@@ -55,10 +63,12 @@ class GameEngineTest {
         }
 
         override fun pause() {
+            pauseCount++
             isPlaying = false
         }
 
         override fun resume() {
+            resumeCount++
             isPlaying = true
         }
 
@@ -89,6 +99,10 @@ class GameEngineTest {
             activateStandbyCount++
             currentFilePath = standbyPreparedPaths.lastOrNull() ?: currentFilePath
             start(speed)
+        }
+
+        override fun setErrorListener(listener: ((String) -> Unit)?) {
+            errorCallback = listener
         }
 
         override fun release() {
@@ -768,5 +782,275 @@ class GameEngineTest {
         assertTrue("Trailing tile must reach HIT_ZONE_Y and be hit cleanly", trailingTapped)
         assertTrue("Loop transition must trigger without hanging", enteredLoopPause)
         assertEquals(GamePhase.PLAYING, engine.phase)
+    }
+
+    @Test
+    fun hostPause_pausesPlayingGame() {
+        val holdTrack = Track(
+            id = "host_pause_test",
+            title = "Host Pause",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.64f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/host_pause.flac",
+            durationSec = 3.0f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.40f, durationSec = 1.20f, lane = 1),
+            ),
+        )
+        val clock = FakeAudioClockController(mapOf("/tmp/host_pause.flac" to 3.0f))
+        val engine = GameEngine(
+            track = holdTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+        )
+        tapStartTile(engine, pointerId = 1L)
+        assertEquals(GamePhase.PLAYING, engine.phase)
+
+        var holdTile: Tile? = null
+        for (tick in 0 until 240) {
+            engine.update(0.016f)
+            val candidate = engine.tiles.firstOrNull {
+                !it.isStartTile && it.isLong && it.state == TileState.ACTIVE && it.bottomY >= 0.72f
+            }
+            if (clock.isPlaying && candidate != null) {
+                val tapY = (candidate.bottomY - 0.03f).coerceIn(candidate.topY, candidate.bottomY)
+                engine.onPointerDown(2L, (candidate.lane + 0.5f) / GameEngine.LANE_COUNT, tapY)
+                holdTile = candidate
+                break
+            }
+        }
+
+        val activeHold = holdTile!!
+        assertTrue("Audio clock should be playing before host pause", clock.isPlaying)
+        assertEquals(TileState.HOLDING, activeHold.state)
+        assertEquals(2L, activeHold.holdingPointerId)
+
+        engine.onHostPaused()
+
+        assertEquals(GamePhase.PAUSED, engine.phase)
+        assertFalse(clock.isPlaying)
+        assertTrue("AudioClockController.pause() must be called", clock.pauseCount >= 1)
+        assertEquals(TileState.HIT, activeHold.state)
+        assertTrue(
+            "All tiles must have cleared pointer state on pause",
+            engine.tiles.all { it.holdingPointerId == -1L && it.holdingPointerX == -1f && it.offTrackSec == 0f },
+        )
+    }
+
+    @Test
+    fun hostPause_ignoredInReadyAndGameOver() {
+        val engine = createEngine()
+        assertEquals(GamePhase.READY, engine.phase)
+        engine.onHostPaused()
+        assertEquals(GamePhase.READY, engine.phase)
+
+        val startTile = engine.tiles.first { it.isStartTile }
+        engine.onPointerDown(1L, (startTile.lane + 0.5f) / GameEngine.LANE_COUNT, (startTile.topY + startTile.bottomY) * 0.5f)
+        assertEquals(GamePhase.PLAYING, engine.phase)
+
+        val wrongLane = (startTile.lane + 1) % GameEngine.LANE_COUNT
+        engine.onPointerDown(2L, (wrongLane + 0.5f) / GameEngine.LANE_COUNT, 0.85f)
+        assertEquals(GamePhase.GAME_OVER, engine.phase)
+
+        engine.onHostPaused()
+        assertEquals(GamePhase.GAME_OVER, engine.phase)
+    }
+
+    @Test
+    fun audioErrorAndDisposeGuardsWorkCleanly() {
+        val track = Track(
+            id = "err_test",
+            title = "Err",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.64f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/err.flac",
+            durationSec = 2.0f,
+            timedNotes = listOf(TimedBeatNote(timeSec = 0.5f, lane = 0)),
+        )
+        val clock = FakeAudioClockController(mapOf("/tmp/err.flac" to 2.0f))
+        val engine = GameEngine(
+            track = track,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+        )
+
+        assertNull(engine.audioError)
+        clock.emitError("Ошибка декодера")
+        assertEquals("Ошибка декодера", engine.audioError)
+        engine.dismissAudioError()
+        assertNull(engine.audioError)
+
+        assertFalse(engine.isDisposed)
+        engine.dispose()
+        assertTrue(engine.isDisposed)
+        val tickBefore = engine.frameTick
+        engine.update(0.016f)
+        assertEquals(tickBefore, engine.frameTick)
+    }
+
+    @Test
+    fun hostPauseAndResumeDuringCustomAudioLeadInDoesNotResumeAudioClockPrematurely() {
+        val track = Track(
+            id = "leadin_pause_test",
+            title = "Lead-In Pause",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/leadin_pause.flac",
+            durationSec = 2.0f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.50f, lane = 1),
+            ),
+        )
+        val clock = FakeAudioClockController(mapOf("/tmp/leadin_pause.flac" to 2.0f))
+        val engine = GameEngine(
+            track = track,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+        )
+
+        tapStartTile(engine, pointerId = 1L)
+        assertEquals(GamePhase.PLAYING, engine.phase)
+        engine.update(0.016f)
+        assertEquals("Audio must not have started during lead-in", 0, clock.startCount)
+        assertFalse(clock.isPlaying)
+
+        engine.onHostPaused()
+        assertEquals(GamePhase.PAUSED, engine.phase)
+        assertEquals(1, clock.pauseCount)
+
+        engine.resume()
+        assertEquals(GamePhase.PLAYING, engine.phase)
+        assertEquals("AudioClockController.resume() must NOT be called during lead-in (!audioStarted)", 0, clock.resumeCount)
+        assertFalse(clock.isPlaying)
+
+        // Advance past lead-in and confirm normal start still fires once
+        for (tick in 0 until 200) {
+            engine.update(0.016f)
+            if (clock.startCount > 0) break
+        }
+        assertEquals(1, clock.startCount)
+        assertTrue(clock.isPlaying)
+        assertEquals(0, clock.resumeCount)
+    }
+
+    @Test
+    fun hostPauseAndResumeDuringLoopTransitionPauseDoesNotResumeAudioClockPrematurely() {
+        val track = Track(
+            id = "loop_pause_test",
+            title = "Loop Pause",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.50f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/loop_pause.flac",
+            durationSec = 1.20f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.25f, lane = 1),
+            ),
+        )
+        val clock = FakeAudioClockController(mapOf("/tmp/loop_pause.flac" to 1.20f))
+        val engine = GameEngine(
+            track = track,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+        )
+
+        tapStartTile(engine, pointerId = 1L)
+
+        var nextPtr = 2L
+        var enteredTransition = false
+        for (tick in 0 until 350) {
+            engine.update(0.016f)
+            val due = engine.tiles.filter { !it.isStartTile && it.state == TileState.ACTIVE && it.bottomY >= 0.72f }
+            for (t in due) {
+                engine.onPointerDown(nextPtr, (t.lane + 0.5f) / GameEngine.LANE_COUNT, (t.topY + t.bottomY) * 0.5f)
+                engine.onPointerUp(nextPtr++)
+            }
+            if (engine.lap == 2 && engine.loopTransitionRemainingSec > 0f) {
+                enteredTransition = true
+                break
+            }
+        }
+
+        assertTrue("Expected loop transition pause to begin", enteredTransition)
+        assertTrue(engine.loopTransitionRemainingSec > 0f)
+        assertEquals(0, clock.resumeCount)
+
+        engine.onHostPaused()
+        assertEquals(GamePhase.PAUSED, engine.phase)
+        assertFalse(clock.isPlaying)
+
+        engine.resume()
+        assertEquals(GamePhase.PLAYING, engine.phase)
+        assertTrue(engine.loopTransitionRemainingSec > 0f)
+        assertEquals("AudioClockController.resume() must NOT be called while loopTransitionRemainingSec > 0f", 0, clock.resumeCount)
+        assertFalse(clock.isPlaying)
+
+        // Finish transition pause and lead-in, confirming standby activation works cleanly
+        for (tick in 0 until 300) {
+            engine.update(0.016f)
+            if (clock.activateStandbyCount > 0) break
+        }
+        assertEquals(1, clock.activateStandbyCount)
+        assertEquals(0, clock.resumeCount)
+    }
+
+    @Test
+    fun effectsSystemParticlePoolWraparoundCapsActiveCountAndRecyclesCleanly() {
+        val effects = EffectsSystem()
+        val random = Random(12345)
+
+        effects.spawnParticles(
+            lane = 1,
+            centerY = 0.78f,
+            count = 180,
+            accent = true,
+            gold = false,
+            random = random,
+        )
+        effects.spawnParticles(
+            lane = 2,
+            centerY = 0.78f,
+            count = 160,
+            accent = false,
+            gold = true,
+            random = random,
+        )
+
+        val activeAfterBurst = effects.particlePool.count { it.active }
+        assertTrue("Active particle count ($activeAfterBurst) must not exceed pool capacity", activeAfterBurst <= EffectsSystem.PARTICLE_POOL_SIZE)
+        assertEquals(EffectsSystem.PARTICLE_POOL_SIZE, activeAfterBurst)
+        assertEquals(activeAfterBurst, effects.activeParticlesSnapshot().size)
+        assertTrue(effects.particlePool.all { it.active && it.life == 1f && it.radiusDp > 0f })
+
+        effects.update(dt = 0.016f, isFever = true, isPlaying = true)
+        effects.spawnParticles(
+            lane = 0,
+            centerY = 0.78f,
+            count = 100,
+            accent = true,
+            random = random,
+        )
+        val activeAfterSecondBurst = effects.particlePool.count { it.active }
+        assertTrue(activeAfterSecondBurst <= EffectsSystem.PARTICLE_POOL_SIZE)
+
+        repeat(40) {
+            effects.update(dt = 0.03f, isFever = false, isPlaying = true)
+        }
+        assertEquals(0, effects.particlePool.count { it.active })
     }
 }
