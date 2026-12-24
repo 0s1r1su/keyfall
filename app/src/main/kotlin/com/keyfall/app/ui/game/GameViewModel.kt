@@ -1,6 +1,8 @@
 package com.keyfall.app.ui.game
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import com.keyfall.app.audio.AudioClockPlayer
 import com.keyfall.app.audio.PianoSynth
 import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.GameEngine
@@ -11,7 +13,7 @@ import com.keyfall.app.game.GameLaunchConfig
  * multi-window) for a given [GameLaunchConfig], while delegating host callbacks through mutable
  * references rebound on each composition so no stale Activity/View references are retained.
  */
-class GameViewModel : ViewModel() {
+class GameViewModel(application: Application) : AndroidViewModel(application) {
 
     private var engine: GameEngine? = null
     private var activeConfig: GameLaunchConfig? = null
@@ -32,6 +34,8 @@ class GameViewModel : ViewModel() {
         existing?.dispose()
 
         var createdRef: GameEngine? = null
+        val needsAudioClock = launchConfig.tracks.any { it.isCustomAudio }
+        val audioPlayer = if (needsAudioClock) AudioClockPlayer(getApplication()) else null
         val created = GameEngine(
             track = launchConfig.primaryTrack,
             synth = synth,
@@ -45,6 +49,7 @@ class GameViewModel : ViewModel() {
                     false
                 }
             },
+            audioPlayer = audioPlayer,
             launchConfig = launchConfig,
             onTrackCompleted = { trackId -> onTrackCompleted?.invoke(trackId) },
         )

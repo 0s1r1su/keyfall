@@ -8,8 +8,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import com.keyfall.app.data.AlbumPalette
 
 val LocalKeyfallColors = staticCompositionLocalOf { LightKeyfallColors }
+val LocalGameTheme = staticCompositionLocalOf { GameTheme.WINTER_HOLIDAY }
 
 private val ClassicPlusLightScheme = lightColorScheme(
     primary = ObsidianInk,
@@ -50,17 +52,38 @@ object KeyfallTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalKeyfallColors.current
+
+    val gameTheme: GameTheme
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalGameTheme.current
 }
 
 @Composable
 fun KeyfallTheme(
     darkTheme: Boolean = false,
+    gameTheme: GameTheme = GameTheme.NEON,
+    albumPalette: AlbumPalette? = null,
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) DarkKeyfallColors else LightKeyfallColors
-    val materialScheme = if (darkTheme) ClassicPlusDarkScheme else ClassicPlusLightScheme
+    val palette = resolveThemeColors(
+        gameTheme = gameTheme,
+        darkTheme = darkTheme,
+        albumPalette = albumPalette,
+    )
+    val baseScheme = if (darkTheme) ClassicPlusDarkScheme else ClassicPlusLightScheme
+    val materialScheme = baseScheme.copy(
+        secondary = palette.accent,
+        background = palette.bg,
+        surface = palette.card,
+        surfaceVariant = palette.surface,
+        outline = palette.hairline,
+    )
 
-    CompositionLocalProvider(LocalKeyfallColors provides palette) {
+    CompositionLocalProvider(
+        LocalKeyfallColors provides palette,
+        LocalGameTheme provides gameTheme,
+    ) {
         MaterialTheme(
             colorScheme = materialScheme,
             typography = Typography,

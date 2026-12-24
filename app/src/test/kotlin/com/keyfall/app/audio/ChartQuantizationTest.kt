@@ -289,4 +289,58 @@ class ChartQuantizationTest {
             directNotes.all { it.timeSec <= AudioBeatAnalyzer.MAX_ANALYZE_SEC && (it.timeSec + it.durationSec) <= AudioBeatAnalyzer.MAX_ANALYZE_SEC },
         )
     }
+
+    @Test
+    fun multibandBeatGrid_snapsJitteredDownbeatsAcrossBassAndMidSections() {
+        val frames = 1000 // 20s at 20ms/frame
+        val bass = MutableList(frames) { 0.03f }
+        val mid = MutableList(frames) { 0.02f }
+        val high = MutableList(frames) { 0.01f }
+
+        // 125 BPM = 0.48s = 24 frames per beat; first half is LOW kick, second half is MID lead
+        for (beat in 1..38) {
+            val jitter = when (beat % 4) {
+                1 -> 1  // +20ms
+                3 -> -1 // -20ms
+                else -> 0
+            }
+            val center = beat * 24 + jitter
+            if (center >= frames - 5) break
+            if (beat <= 19) {
+                bass[center] = 0.90f
+                bass[center + 1] = 0.60f
+            } else {
+                mid[center] = 0.88f
+                mid[center + 1] = 0.58f
+            }
+        }
+
+        val est = AudioBeatAnalyzer.estimateTempoFromBandEnergies(bass, mid, high, frameMs = 20)
+        assertNotNull("Expected TempoEstimate for 125 BPM cross-section track", est)
+        assertTrue("Expected BPM near 125 +/- 1.5, got ${est!!.bpm}", abs(est.bpm - 125f) <= 1.5f)
+
+        val notes = AudioBeatAnalyzer.extractNotesFromBandEnergies(
+            bass = bass,
+            mid = mid,
+            high = high,
+            difficulty = Difficulty.MEDIUM,
+            durationSec = 20f,
+            frameMs = 20,
+        )
+        assertTrue("Expected notes across both bass and mid sections, got ${notes.size}", notes.size >= 28)
+        assertTrue("Expected notes in first 10s bass section", notes.any { it.timeSec < 9.0f })
+        assertTrue("Expected notes in second 10s mid section", notes.any { it.timeSec > 10.5f })
+
+        val beatSec = 60f / est.bpm
+        val phaseSec = est.phaseFrames * 0.020f
+        val step2 = beatSec * 0.5f
+        for (note in notes) {
+            val k = ((note.timeSec - phaseSec) / step2).roundToInt()
+            val grid = phaseSec + k * step2
+            assertTrue(
+                "Note at ${note.timeSec}s drifted from beat grid ($grid)",
+                abs(note.timeSec - grid) <= 0.005f,
+            )
+        }
+    }
 }

@@ -2,6 +2,7 @@ package com.keyfall.app.game
 
 import androidx.compose.runtime.Immutable
 import com.keyfall.app.audio.TimedBeatNote
+import com.keyfall.app.data.AlbumPalette
 
 /**
  * Single note event in a melody track.
@@ -35,9 +36,12 @@ data class Track(
     val notes: List<MelodyNote>,
     val previewNoteCount: Int = 22,
     val isEndless: Boolean = false,
+    val isHoliday: Boolean = false,
     val audioFilePath: String? = null,
     val durationSec: Float = 0f,
     val timedNotes: List<TimedBeatNote> = emptyList(),
+    val albumArtPath: String? = null,
+    val albumPalette: AlbumPalette? = null,
 ) {
     val isCustomAudio: Boolean get() = audioFilePath != null && timedNotes.isNotEmpty()
 }
@@ -56,6 +60,86 @@ object TrackLibrary {
     private const val C6 = 84; private const val D6 = 86; private const val E6 = 88
 
     private fun n(midi: Int, beats: Float = 1.0f) = MelodyNote(midi, beats)
+
+    private fun buildJingleBells(): List<MelodyNote> {
+        val chorus = listOf(
+            n(E5), n(E5), n(E5, 1.9f),
+            n(E5), n(E5), n(E5, 1.9f),
+            n(E5), n(G5), n(C5), n(D5), n(E5, 2.2f),
+            n(F5), n(F5), n(F5), n(F5), n(F5), n(E5), n(E5), n(E5),
+            n(E5), n(D5), n(D5), n(E5), n(D5, 1.8f), n(G5, 1.8f),
+            n(E5), n(E5), n(E5, 1.9f),
+            n(E5), n(E5), n(E5, 1.9f),
+            n(E5), n(G5), n(C5), n(D5), n(E5, 2.2f),
+            n(F5), n(F5), n(F5), n(F5), n(F5), n(E5), n(E5), n(E5),
+            n(G5), n(G5), n(F5), n(D5), n(C5, 2.4f),
+        )
+        val verse = listOf(
+            n(G4), n(E5), n(D5), n(C5), n(G4, 2.0f),
+            n(G4), n(E5), n(D5), n(C5), n(A4, 2.0f),
+            n(A4), n(F5), n(E5), n(D5), n(B4, 2.0f),
+            n(G5), n(G5), n(F5), n(D5), n(E5, 2.0f),
+            n(G4), n(E5), n(D5), n(C5), n(G4, 2.0f),
+            n(G4), n(E5), n(D5), n(C5), n(A4, 2.0f),
+            n(A4), n(F5), n(E5), n(D5), n(G5), n(G5), n(G5), n(G5),
+            n(A5), n(G5), n(F5), n(D5), n(C5, 2.2f),
+        )
+        return chorus + verse + chorus
+    }
+
+    private fun buildCarolOfTheBells(): List<MelodyNote> {
+        val ostinato = listOf(
+            n(C5), n(B4), n(C5), n(A4, 1.7f),
+        )
+        val motifHigh = listOf(
+            n(E5), n(D5), n(E5), n(C5, 1.7f),
+        )
+        val cascade = listOf(
+            n(A5), n(A5), n(A5), n(G5), n(F5), n(E5),
+            n(E5), n(E5), n(D5), n(C5), n(D5), n(D5), n(D5), n(E5), n(D5), n(A4, 1.9f),
+        )
+        val bridge = listOf(
+            n(E4), n(Fs4), n(Gs4), n(A4), n(B4), n(C5), n(D5), n(E5), n(D5), n(C5, 1.8f),
+            n(E4), n(Fs4), n(Gs4), n(A4), n(B4), n(C5), n(D5), n(E5), n(D5), n(C5, 1.8f),
+        )
+        return ostinato + ostinato + ostinato + ostinato +
+            motifHigh + motifHigh +
+            cascade + bridge +
+            ostinato + ostinato +
+            listOf(n(E5), n(A5, 2.4f))
+    }
+
+    private fun buildWeWishYou(): List<MelodyNote> {
+        val chorus = listOf(
+            n(G4), n(C5), n(C5), n(D5), n(C5), n(B4), n(A4), n(A4),
+            n(A4), n(D5), n(D5), n(E5), n(D5), n(C5), n(B4), n(G4),
+            n(G4), n(E5), n(E5), n(F5), n(E5), n(D5), n(C5), n(A4),
+            n(G4), n(G4), n(A4), n(D5), n(B4), n(C5, 2.2f),
+        )
+        val verse = listOf(
+            n(G4), n(C5), n(C5), n(C5), n(B4, 1.8f),
+            n(B4), n(C5), n(B4), n(A4), n(G4, 1.8f),
+            n(D5), n(E5), n(D5), n(D5), n(C5), n(C5), n(G5),
+            n(G4), n(G4), n(G4), n(A4), n(D5), n(B4), n(C5, 2.2f),
+        )
+        return chorus + verse + chorus
+    }
+
+    private fun buildYolochka(): List<MelodyNote> {
+        val verse = listOf(
+            n(G4), n(E5), n(E5), n(D5), n(E5), n(C5), n(G4), n(G4),
+            n(G4), n(E5), n(E5), n(F5), n(D5), n(G5, 2.0f),
+            n(G5), n(A4), n(A4), n(F5), n(F5), n(E5), n(D5), n(C5),
+            n(G4), n(E5), n(E5), n(D5), n(E5), n(C5, 2.2f),
+        )
+        val upper = listOf(
+            n(G4), n(E5), n(E5), n(D5), n(E5), n(C5), n(G4), n(G4),
+            n(G4), n(E5), n(E5), n(F5), n(D5), n(G5, 2.0f),
+            n(G5), n(A5), n(A5), n(F5), n(F5), n(E5), n(D5), n(C5),
+            n(G4), n(E5), n(E5), n(D5), n(E5), n(C5, 2.5f),
+        )
+        return verse + upper
+    }
 
     private fun buildFurElise(): List<MelodyNote> {
         val themeA = listOf(
@@ -372,6 +456,54 @@ object TrackLibrary {
             speedStepPerLap = 0.16f,
             notes = buildMegalovania(),
             previewNoteCount = 22,
+        ),
+        Track(
+            id = "jingle_bells",
+            title = "Jingle Bells",
+            composer = "Дж. Л. Пьерпонт",
+            difficulty = Difficulty.EASY,
+            baseSpeed = 0.54f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.12f,
+            notes = buildJingleBells(),
+            previewNoteCount = 24,
+            isHoliday = true,
+        ),
+        Track(
+            id = "carol_of_the_bells",
+            title = "Carol of the Bells",
+            composer = "Н. Леонтович (Щедрик)",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.66f,
+            maxSpeed = 1.56f,
+            speedStepPerLap = 0.14f,
+            notes = buildCarolOfTheBells(),
+            previewNoteCount = 24,
+            isHoliday = true,
+        ),
+        Track(
+            id = "we_wish_you_merry",
+            title = "We Wish You a Merry Christmas",
+            composer = "Традиционная колядка",
+            difficulty = Difficulty.EASY,
+            baseSpeed = 0.56f,
+            maxSpeed = 1.42f,
+            speedStepPerLap = 0.12f,
+            notes = buildWeWishYou(),
+            previewNoteCount = 22,
+            isHoliday = true,
+        ),
+        Track(
+            id = "yolochka",
+            title = "В лесу родилась ёлочка",
+            composer = "Л. Бекман",
+            difficulty = Difficulty.EASY,
+            baseSpeed = 0.52f,
+            maxSpeed = 1.38f,
+            speedStepPerLap = 0.12f,
+            notes = buildYolochka(),
+            previewNoteCount = 20,
+            isHoliday = true,
         ),
         Track(
             id = "endless_flow",

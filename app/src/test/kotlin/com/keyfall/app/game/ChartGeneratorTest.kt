@@ -12,7 +12,7 @@ class ChartGeneratorTest {
 
     @Test
     fun builtInFiniteTracksHaveSafePostChordGapAndNonOverlappingNextLane() {
-        assertEquals(8, finiteTracks.size)
+        assertEquals(12, finiteTracks.size)
 
         var totalChordsChecked = 0
         for (track in finiteTracks) {

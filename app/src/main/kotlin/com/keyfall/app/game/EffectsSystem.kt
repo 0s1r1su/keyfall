@@ -4,18 +4,45 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.random.Random
 
+data class Snowflake(
+    var x: Float = 0f,
+    var y: Float = 0f,
+    var baseSpeedY: Float = 0.08f,
+    var radiusDp: Float = 2f,
+    var alpha: Float = 0.5f,
+    var phaseRad: Float = 0f,
+    var swayFreq: Float = 1.4f,
+    var parallaxLayer: Int = 1,
+)
+
 /**
- * Manages gameplay visual effects: pre-allocated 256-slot particle pool, ripples,
- * floating score labels, lane flashes, wrong-tap marker, and per-frame plain Float
- * animation values read only in the Canvas/graphicsLayer draw phase.
+ * Manages gameplay visual effects: pre-allocated 256-slot particle pool, zero-allocation
+ * 72-slot parallax snowfall pool, ripples, floating score labels, lane flashes, wrong-tap marker,
+ * decaying camera shake, and per-frame plain Float animation values read only in draw phase.
  */
 class EffectsSystem {
     companion object {
         const val PARTICLE_POOL_SIZE = 256
+        const val SNOW_POOL_SIZE = 72
     }
 
     val particlePool: Array<Particle> = Array(PARTICLE_POOL_SIZE) { Particle() }
     private var nextParticleCursor = 0
+
+    val snowPool: Array<Snowflake> = Array(SNOW_POOL_SIZE) { idx ->
+        val rng = Random(1203L + idx * 97L)
+        val layer = idx % 3
+        Snowflake(
+            x = rng.nextFloat(),
+            y = rng.nextFloat(),
+            baseSpeedY = 0.045f + layer * 0.028f + rng.nextFloat() * 0.025f,
+            radiusDp = 1.5f + layer * 0.9f + rng.nextFloat() * 0.8f,
+            alpha = 0.28f + layer * 0.16f + rng.nextFloat() * 0.16f,
+            phaseRad = rng.nextFloat() * 6.283f,
+            swayFreq = 0.9f + rng.nextFloat() * 1.4f,
+            parallaxLayer = layer,
+        )
+    }
 
     val ripples = mutableListOf<RippleEffect>()
     val floatingLabels = mutableListOf<FloatingLabel>()
@@ -26,9 +53,34 @@ class EffectsSystem {
 
     // Plain Float vars (not Compose Snapshot State) — read only in graphicsLayer / Canvas draw phase
     var screenShake: Float = 0f
+    var cameraShakeOffsetXDp: Float = 0f
+    var cameraShakeOffsetYDp: Float = 0f
+    private var cameraShakeRemainingSec: Float = 0f
+    private var cameraShakeMaxSec: Float = 0.20f
+    private var cameraShakeAmplitudeDp: Float = 0f
+    private var cameraShakePhaseRad: Float = 0f
+
     var feverPulse: Float = 0f
     var feverIntensity: Float = 0f
     var speedBannerAlpha: Float = 0f
+
+    // Real-time FFT & dynamic drop modifier visuals (plain Floats, zero recomposition)
+    var fftBass: Float = 0f
+    var fftMid: Float = 0f
+    var fftHigh: Float = 0f
+    var dropIntensity: Float = 0f
+    var highwayTiltDeg: Float = 0f
+    var highwayPitchDeg: Float = 0f
+    private var tiltPhaseRad: Float = 0f
+
+    val reactiveParticleScale: Float
+        get() = 1f + fftBass * 0.85f + dropIntensity * 0.35f
+
+    val reactiveColorMix: Float
+        get() = (fftMid * 0.65f + fftHigh * 0.35f + dropIntensity * 0.45f).coerceIn(0f, 1f)
+
+    val reactiveBgPulse: Float
+        get() = (fftBass * 0.72f + dropIntensity * 0.38f).coerceIn(0f, 1f)
 
     fun reset() {
         for (i in 0 until PARTICLE_POOL_SIZE) {
@@ -43,9 +95,27 @@ class EffectsSystem {
         laneFlashError.fill(false)
         wrongTapMarker = null
         screenShake = 0f
+        cameraShakeRemainingSec = 0f
+        cameraShakeAmplitudeDp = 0f
+        cameraShakeOffsetXDp = 0f
+        cameraShakeOffsetYDp = 0f
+        cameraShakePhaseRad = 0f
         feverPulse = 0f
         feverIntensity = 0f
         speedBannerAlpha = 0f
+        fftBass = 0f
+        fftMid = 0f
+        fftHigh = 0f
+        dropIntensity = 0f
+        highwayTiltDeg = 0f
+        highwayPitchDeg = 0f
+        tiltPhaseRad = 0f
+    }
+
+    fun triggerCameraShake(amplitudeDp: Float = 3.2f, durationSec: Float = 0.20f) {
+        cameraShakeAmplitudeDp = maxOf(cameraShakeAmplitudeDp, amplitudeDp.coerceIn(1.5f, 4.5f))
+        cameraShakeMaxSec = durationSec.coerceIn(0.12f, 0.35f)
+        cameraShakeRemainingSec = cameraShakeMaxSec
     }
 
     fun flashLane(lane: Int, alpha: Float, isError: Boolean) {
@@ -104,6 +174,7 @@ class EffectsSystem {
         count: Int,
         accent: Boolean,
         gold: Boolean = false,
+        colorKind: Int = 0,
         centerXOverride: Float? = null,
         random: Random,
     ) {
@@ -120,6 +191,7 @@ class EffectsSystem {
             slot.life = 1f
             slot.isAccent = accent && !gold && random.nextFloat() < 0.65f
             slot.isGold = gold && random.nextFloat() < 0.80f
+            slot.colorKind = if (colorKind != 0) colorKind else random.nextInt(4)
             slot.active = true
         }
     }
@@ -149,6 +221,20 @@ class EffectsSystem {
         if (screenShake > 0f) {
             screenShake = (screenShake - dt * 4.5f).coerceAtLeast(0f)
         }
+        if (cameraShakeRemainingSec > 0f) {
+            cameraShakeRemainingSec = (cameraShakeRemainingSec - dt).coerceAtLeast(0f)
+            cameraShakePhaseRad += dt * 48f
+            val decay = (cameraShakeRemainingSec / cameraShakeMaxSec).coerceIn(0f, 1f)
+            val mag = cameraShakeAmplitudeDp * decay
+            cameraShakeOffsetXDp = sin(cameraShakePhaseRad) * mag
+            cameraShakeOffsetYDp = cos(cameraShakePhaseRad * 1.37f) * mag * 0.75f
+            if (cameraShakeRemainingSec <= 0f) {
+                cameraShakeAmplitudeDp = 0f
+                cameraShakeOffsetXDp = 0f
+                cameraShakeOffsetYDp = 0f
+            }
+        }
+        updateSnowfall(dt, isPlaying)
         if (feverPulse > 0f) {
             feverPulse = (feverPulse - dt * 3.2f).coerceAtLeast(0f)
         }
@@ -189,6 +275,68 @@ class EffectsSystem {
             l.progress += dt * 1.75f
             if (l.progress >= 1f) labelIter.remove()
         }
+    }
+
+    fun updateAudioReactivity(
+        rawBass: Float,
+        rawMid: Float,
+        rawHigh: Float,
+        targetDrop: Float,
+        dt: Float,
+        isPlaying: Boolean,
+    ) {
+        val bTarget = if (isPlaying) rawBass.coerceIn(0f, 1f) else 0f
+        val mTarget = if (isPlaying) rawMid.coerceIn(0f, 1f) else 0f
+        val hTarget = if (isPlaying) rawHigh.coerceIn(0f, 1f) else 0f
+        val dTarget = if (isPlaying) targetDrop.coerceIn(0f, 1f) else 0f
+
+        fftBass = slewBand(fftBass, bTarget, dt)
+        fftMid = slewBand(fftMid, mTarget, dt)
+        fftHigh = slewBand(fftHigh, hTarget, dt)
+
+        val dropRate = if (dTarget > dropIntensity) 4.2f else 2.4f
+        dropIntensity += (dTarget - dropIntensity) * (dt * dropRate).coerceAtMost(1f)
+
+        if (isPlaying && (dropIntensity > 0.02f || fftBass > 0.50f)) {
+            tiltPhaseRad += dt * (2.4f + dropIntensity * 2.1f)
+            val bassSway = ((fftBass - 0.50f).coerceAtLeast(0f) / 0.50f) * 0.85f
+            val targetTilt = sin(tiltPhaseRad) * (dropIntensity * 3.8f + bassSway)
+            val targetPitch = dropIntensity * 7.2f + fftBass * 1.2f
+            val slew = (dt * 6.0f).coerceAtMost(1f)
+            highwayTiltDeg += (targetTilt - highwayTiltDeg) * slew
+            highwayPitchDeg += (targetPitch - highwayPitchDeg) * slew
+        } else {
+            val decay = (dt * 5.5f).coerceAtMost(1f)
+            highwayTiltDeg += (0f - highwayTiltDeg) * decay
+            highwayPitchDeg += (0f - highwayPitchDeg) * decay
+        }
+    }
+
+    private fun updateSnowfall(dt: Float, isPlaying: Boolean) {
+        val bassBoost = if (isPlaying) fftBass * 1.85f else 0f
+        val blizzardFactor = 1f + bassBoost + dropIntensity * 2.25f
+        val windX = if (isPlaying) (fftBass * 0.08f + dropIntensity * 0.16f) else 0.015f
+
+        for (i in 0 until SNOW_POOL_SIZE) {
+            val s = snowPool[i]
+            s.phaseRad += dt * (s.swayFreq + dropIntensity * 3.0f)
+            val layerMult = 0.65f + s.parallaxLayer * 0.35f
+            s.y += s.baseSpeedY * blizzardFactor * layerMult * dt
+            s.x += (sin(s.phaseRad) * (0.032f + bassBoost * 0.04f) + windX) * dt
+            if (s.y > 1.04f) {
+                s.y = -0.04f
+            }
+            if (s.x > 1.04f) {
+                s.x -= 1.08f
+            } else if (s.x < -0.04f) {
+                s.x += 1.08f
+            }
+        }
+    }
+
+    private fun slewBand(current: Float, target: Float, dt: Float): Float {
+        val rate = if (target > current) 18f else 6.5f
+        return (current + (target - current) * (dt * rate).coerceAtMost(1f)).coerceIn(0f, 1f)
     }
 
     /**

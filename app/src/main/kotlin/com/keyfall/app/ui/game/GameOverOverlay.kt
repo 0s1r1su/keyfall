@@ -1,6 +1,7 @@
 package com.keyfall.app.ui.game
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -14,7 +15,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -24,6 +27,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -32,11 +38,15 @@ import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GameOverReason
 import com.keyfall.app.ui.theme.KeyfallTheme
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun GameOverOverlay(
     engine: GameEngine,
     bestScoreBefore: Int,
+    onContinueEndless: (() -> Unit)? = null,
     onReplay: () -> Unit,
     onMenu: () -> Unit,
 ) {
@@ -48,6 +58,7 @@ fun GameOverOverlay(
         0
     }
     val reasonLabel = when {
+        engine.canContinueEndless -> "МЕЛОДИЯ ПРОЙДЕНА ★"
         engine.isPlaylistCompleted -> "ПЛЕЙЛИСТ ПРОЙДЕН"
         engine.gameOverReason == GameOverReason.MISSED_TILE -> "Плитка ускользнула"
         engine.gameOverReason == GameOverReason.WRONG_TAP -> "Промах мимо плитки"
@@ -80,7 +91,9 @@ fun GameOverOverlay(
             shadowElevation = 16.dp,
         ) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier
+                    .padding(22.dp)
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (engine.isNewRecord && engine.score > 0) {
@@ -182,13 +195,100 @@ fun GameOverOverlay(
                     StatCell(label = "ТОЧНОСТЬ", value = "$perfectPct%")
                 }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                // FC / AP badges + Chill miss counter
+                if (engine.isAllPerfect || engine.isFullCombo || (engine.chillMode && engine.missCount > 0)) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (engine.isAllPerfect) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.goldSoft,
+                                border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.55f)),
+                            ) {
+                                Text(
+                                    text = "✦ ALL PERFECT (AP)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Black,
+                                    letterSpacing = 0.8.sp,
+                                    color = colors.gold,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+                                )
+                            }
+                        } else if (engine.isFullCombo) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.okSoft,
+                                border = BorderStroke(1.dp, colors.ok.copy(alpha = 0.50f)),
+                            ) {
+                                Text(
+                                    text = "✓ FULL COMBO (FC)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.8.sp,
+                                    color = colors.ok,
+                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                        if (engine.chillMode && engine.missCount > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.surface,
+                                border = BorderStroke(1.dp, colors.hairline),
+                            ) {
+                                Text(
+                                    text = "CHILL · ПРОМАХОВ: ${engine.missCount}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.textMuted,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Hit Error Bar (-150 ms .. 0 .. +150 ms)
+                val offsets = engine.hitOffsetsMs
+                if (offsets.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HitErrorBarCard(
+                        offsetsMs = offsets,
+                        avgOffsetMs = engine.averageHitOffsetMs,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                if (engine.canContinueEndless && onContinueEndless != null) {
+                    Button(
+                        onClick = onContinueEndless,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accent,
+                            contentColor = colors.buttonFg,
+                        ),
+                    ) {
+                        Text(
+                            text = "Продолжить (Бесконечный режим) ∞",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
 
                 Button(
                     onClick = onReplay,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(52.dp),
+                        .height(50.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.buttonBg,
@@ -210,6 +310,115 @@ fun GameOverOverlay(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun HitErrorBarCard(
+    offsetsMs: List<Float>,
+    avgOffsetMs: Float,
+) {
+    val colors = KeyfallTheme.colors
+    val roundedAvg = avgOffsetMs.roundToInt()
+    val avgLabel = when {
+        abs(roundedAvg) <= 3 -> "Среднее: ${roundedAvg} мс (точно в центр)"
+        roundedAvg < 0 -> "Среднее: ${roundedAvg} мс (рано)"
+        else -> "Среднее: +${roundedAvg} мс (поздно)"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surface, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "РАНО −150мс",
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.accent,
+            )
+            Text(
+                text = "0 мс",
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.ok,
+            )
+            Text(
+                text = "+150мс ПОЗДНО",
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = colors.gold,
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(20.dp),
+        ) {
+            val w = size.width
+            val h = size.height
+            val centerX = w * 0.5f
+
+            // Base scale bar
+            drawRoundRect(
+                color = colors.card,
+                topLeft = Offset(0f, h * 0.25f),
+                size = Size(w, h * 0.50f),
+                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+            )
+            // Tight perfect zone band (+/- 40ms)
+            val perfectHalfW = (40f / 150f) * (w * 0.5f)
+            drawRect(
+                color = colors.ok.copy(alpha = 0.20f),
+                topLeft = Offset(centerX - perfectHalfW, h * 0.25f),
+                size = Size(perfectHalfW * 2f, h * 0.50f),
+            )
+            // Center 0ms line
+            drawLine(
+                color = colors.ok,
+                start = Offset(centerX, 1.dp.toPx()),
+                end = Offset(centerX, h - 1.dp.toPx()),
+                strokeWidth = 1.8.dp.toPx(),
+            )
+            // Hit ticks
+            val tickStroke = 1.8.dp.toPx()
+            for (i in offsetsMs.indices) {
+                val ms = offsetsMs[i].coerceIn(-150f, 150f)
+                val x = ((ms / 150f) * 0.5f + 0.5f) * w
+                val dotColor = when {
+                    abs(ms) <= 40f -> colors.ok
+                    ms < 0f -> colors.accent
+                    else -> colors.gold
+                }
+                drawLine(
+                    color = dotColor.copy(alpha = 0.72f),
+                    start = Offset(x, h * 0.22f),
+                    end = Offset(x, h * 0.78f),
+                    strokeWidth = tickStroke,
+                )
+            }
+            // Average triangle/marker line
+            val avgX = ((avgOffsetMs.coerceIn(-150f, 150f) / 150f) * 0.5f + 0.5f) * w
+            drawCircle(
+                color = colors.textPrimary,
+                radius = 3.2.dp.toPx(),
+                center = Offset(avgX, h * 0.5f),
+            )
+        }
+        Spacer(modifier = Modifier.height(5.dp))
+        Text(
+            text = String.format(Locale.US, "%s · %d нот", avgLabel, offsetsMs.size),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = colors.textMuted,
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+        )
     }
 }
 

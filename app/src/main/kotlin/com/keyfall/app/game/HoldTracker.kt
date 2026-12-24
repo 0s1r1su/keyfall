@@ -35,6 +35,7 @@ object HoldTracker {
         effects: EffectsSystem,
         synth: PianoSynth,
         random: Random,
+        onHoldPulse: (() -> Unit)? = null,
     ): Boolean {
         val newProgress = maxOf(tile.holdProgress, targetProgress.coerceIn(0f, 1f))
         val delta = (newProgress - tile.holdProgress).coerceAtLeast(0f)
@@ -55,16 +56,17 @@ object HoldTracker {
 
         if (tile.holdTickAccum >= 0.25f) {
             tile.holdTickAccum -= 0.25f
-            scoreKeeper.addHoldTickBonus()
+            scoreKeeper.addHoldTickBonus(isGold = tile.isGold)
+            onHoldPulse?.invoke()
             val sparkLane = tile.laneFAtProgress(tile.holdProgress)
                 .roundToInt()
                 .coerceIn(0, GameEngine.LANE_COUNT - 1)
             effects.spawnParticles(
                 lane = sparkLane,
                 centerY = (tile.bottomY - tile.height * tile.holdProgress).coerceIn(0.1f, 0.95f),
-                count = 3,
-                accent = !scoreKeeper.isFever,
-                gold = scoreKeeper.isFever,
+                count = if (tile.isGold) 5 else 3,
+                accent = !scoreKeeper.isFever && !tile.isGold,
+                gold = scoreKeeper.isFever || tile.isGold,
                 centerXOverride = tile.centerXAtProgress(tile.holdProgress),
                 random = random,
             )
@@ -103,23 +105,24 @@ object HoldTracker {
         tile.offTrackSec = 0f
         tile.state = TileState.HIT
         if (fullBonus) {
-            val bonus = scoreKeeper.addHoldCompletionBonus()
+            val bonus = scoreKeeper.addHoldCompletionBonus(isGold = tile.isGold)
             val endLane = tile.laneFAtProgress(tile.holdProgress)
                 .roundToInt()
                 .coerceIn(0, GameEngine.LANE_COUNT - 1)
+            val useGold = scoreKeeper.isFever || tile.isGold
             effects.spawnFloatingLabel(
                 lane = endLane,
                 y = tile.topY.coerceIn(0.14f, 0.85f),
-                text = "PERFECT +$bonus",
-                isAccent = !scoreKeeper.isFever,
-                isGold = scoreKeeper.isFever,
+                text = if (tile.isGold) "GOLD +$bonus" else "PERFECT +$bonus",
+                isAccent = !useGold,
+                isGold = useGold,
             )
             effects.spawnParticles(
                 lane = endLane,
                 centerY = tile.topY.coerceIn(0.1f, 0.9f),
-                count = 12,
-                accent = !scoreKeeper.isFever,
-                gold = scoreKeeper.isFever,
+                count = if (tile.isGold) 16 else 12,
+                accent = !useGold,
+                gold = useGold,
                 centerXOverride = tile.centerXAtProgress(tile.holdProgress),
                 random = random,
             )

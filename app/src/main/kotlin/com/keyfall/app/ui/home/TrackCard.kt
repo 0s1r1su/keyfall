@@ -1,8 +1,10 @@
 package com.keyfall.app.ui.home
 
+import android.graphics.BitmapFactory
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -22,12 +24,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,6 +43,8 @@ import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.Difficulty
 import com.keyfall.app.game.Track
 import com.keyfall.app.ui.theme.KeyfallTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @Composable
@@ -60,6 +68,21 @@ fun TrackCard(
         animationSpec = spring(stiffness = 650f, dampingRatio = 0.7f),
         label = "cardScale",
     )
+    val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, track.albumArtPath) {
+        val p = track.albumArtPath
+        value = if (!p.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                try {
+                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                    BitmapFactory.decodeFile(p, opts)?.asImageBitmap()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+    }
 
     val (badgeBg, badgeFg) = when (track.difficulty) {
         Difficulty.EASY -> colors.okSoft to colors.ok
@@ -89,11 +112,36 @@ fun TrackCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
+            if (thumbBitmap != null) {
+                Image(
+                    bitmap = thumbBitmap!!,
+                    contentDescription = track.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(46.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+            }
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    if (track.isHoliday) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.accentSoft,
+                        ) {
+                            Text(
+                                text = "❄️ НГ",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
                     if (track.isCustomAudio) {
                         val formatLabel = track.audioFilePath
                             ?.substringAfterLast('.', "АУДИО")

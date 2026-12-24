@@ -3,7 +3,10 @@ package com.keyfall.app.data
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
+import com.keyfall.app.game.PlaylistPlayOrder
 import com.keyfall.app.game.SpeedProgression
+import com.keyfall.app.ui.theme.GameTheme
+import com.keyfall.app.ui.theme.currentDefaultGameTheme
 
 @Immutable
 data class LibraryStatsSnapshot(
@@ -102,6 +105,24 @@ class ScoreRepository(context: Context) {
 
     fun setDarkTheme(dark: Boolean) {
         prefs.edit().putBoolean("dark_theme", dark).apply()
+    }
+
+    fun getGameTheme(): GameTheme {
+        val saved = prefs.getString("game_theme", null)
+        return GameTheme.entries.firstOrNull { it.name == saved } ?: currentDefaultGameTheme()
+    }
+
+    fun setGameTheme(theme: GameTheme) {
+        prefs.edit().putString("game_theme", theme.name).apply()
+    }
+
+    fun getPlaylistPlayOrder(): PlaylistPlayOrder {
+        val saved = prefs.getString("playlist_play_order", null)
+        return PlaylistPlayOrder.entries.firstOrNull { it.name == saved } ?: PlaylistPlayOrder.IN_ORDER
+    }
+
+    fun setPlaylistPlayOrder(order: PlaylistPlayOrder) {
+        prefs.edit().putString("playlist_play_order", order.name).apply()
     }
 
     fun getAudioOffsetMs(): Int = prefs.getInt("audio_offset_ms", 0).coerceIn(-150, 150)

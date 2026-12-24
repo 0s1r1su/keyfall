@@ -23,15 +23,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.keyfall.app.game.SpeedProgression
+import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.KeyfallTheme
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun PauseOverlay(
     trackTitle: String,
     score: Int,
+    highwaySpeedMultiplier: Float = 1.0f,
+    gameTheme: GameTheme = GameTheme.NEON,
+    onChangeGameTheme: (GameTheme) -> Unit = {},
+    onChangeHighwaySpeed: (Float) -> Unit = {},
     onResume: () -> Unit,
     onRestart: () -> Unit,
     onMenu: () -> Unit,
@@ -81,7 +90,106 @@ fun PauseOverlay(
                     fontSize = 14.sp,
                     color = colors.textMuted,
                 )
-                Spacer(modifier = Modifier.height(22.dp))
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Dynamic Highway Speed control (music remains at 1.0x pitch/tempo)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surface, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "СКОРОСТЬ ПОЛОТНА",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.1.sp,
+                            color = colors.textLight,
+                        )
+                        Text(
+                            text = "Музыка всегда 1.0×",
+                            fontSize = 11.sp,
+                            color = colors.textMuted,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val next = ((highwaySpeedMultiplier - 0.1f) * 10f).roundToInt() / 10f
+                                onChangeHighwaySpeed(next.coerceAtLeast(SpeedProgression.MIN_HIGHWAY_MULTIPLIER))
+                            },
+                            enabled = highwaySpeedMultiplier > SpeedProgression.MIN_HIGHWAY_MULTIPLIER + 0.02f,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.hairline),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text("−", fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                        }
+                        Text(
+                            text = String.format(Locale.US, "%.1f×", highwaySpeedMultiplier),
+                            style = TextStyle(
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                                color = colors.accent,
+                            ),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val next = ((highwaySpeedMultiplier + 0.1f) * 10f).roundToInt() / 10f
+                                onChangeHighwaySpeed(next.coerceAtMost(SpeedProgression.MAX_HIGHWAY_MULTIPLIER))
+                            },
+                            enabled = highwaySpeedMultiplier < SpeedProgression.MAX_HIGHWAY_MULTIPLIER - 0.02f,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.hairline),
+                            modifier = Modifier.height(34.dp),
+                        ) {
+                            Text("+", fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Quick theme switcher directly in Pause Menu
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    GameTheme.entries.forEach { theme ->
+                        val active = theme == gameTheme
+                        Surface(
+                            onClick = { onChangeGameTheme(theme) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) colors.accentSoft else colors.surface,
+                            border = BorderStroke(
+                                width = if (active) 1.5.dp else 1.dp,
+                                color = if (active) colors.accent else colors.hairline,
+                            ),
+                        ) {
+                            Box(
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = theme.shortLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (active) colors.accent else colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
 
                 Button(
                     onClick = onResume,

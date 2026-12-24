@@ -133,6 +133,15 @@ internal class SynthRenderer(
     private val slots = Array(TOTAL_SLOTS) { VoiceSlot() }
     private val commandQueue = ConcurrentLinkedQueue<SynthCommand>()
     private val nextVoiceId = AtomicInteger(1)
+    private val fft = FftProcessor(512)
+    private val fftScratch = FloatArray(3)
+
+    @Volatile var liveBass: Float = 0f
+        private set
+    @Volatile var liveMid: Float = 0f
+        private set
+    @Volatile var liveHigh: Float = 0f
+        private set
 
     private val stealReleaseStep: Float = 1f / (sampleRate * 0.005f).coerceAtLeast(1f)
     private val damperReleaseStep: Float = 1f / (sampleRate * 0.14f).coerceAtLeast(1f)
@@ -177,6 +186,9 @@ internal class SynthRenderer(
         if (muted) {
             clearSlots()
             outPcm.fill(0)
+            liveBass = 0f
+            liveMid = 0f
+            liveHigh = 0f
             return
         }
 
@@ -190,6 +202,9 @@ internal class SynthRenderer(
         }
         if (!anyActive) {
             outPcm.fill(0)
+            liveBass *= 0.85f
+            liveMid *= 0.85f
+            liveHigh *= 0.85f
             return
         }
 
@@ -249,6 +264,11 @@ internal class SynthRenderer(
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 .toShort()
         }
+
+        fft.analyzePcm16(outPcm, sampleRate, fftScratch)
+        liveBass = fftScratch[0]
+        liveMid = fftScratch[1]
+        liveHigh = fftScratch[2]
     }
 
     private fun drainCommands() {
@@ -440,6 +460,19 @@ class PianoSynth {
         audioTrack = null
     }
 
+    fun pollSpectrum(outBands: FloatArray) {
+        if (outBands.size < 3) return
+        if (isMuted) {
+            outBands[0] = 0f
+            outBands[1] = 0f
+            outBands[2] = 0f
+            return
+        }
+        outBands[0] = renderer.liveBass
+        outBands[1] = renderer.liveMid
+        outBands[2] = renderer.liveHigh
+    }
+
     fun playNote(midiNote: Int, velocity: Double = 1.0) {
         if (isMuted) return
         renderer.enqueueNote(midiNote, velocity)
@@ -465,6 +498,15 @@ class PianoSynth {
         // Gentle sparkling fifth
         playNote(84, velocity = 0.55)
         playNote(91, velocity = 0.45)
+    }
+
+    fun playHolidayBells() {
+        if (isMuted) return
+        // Soft shimmering crystal sleigh-bell chord
+        playNote(84, velocity = 0.34)
+        playNote(88, velocity = 0.30)
+        playNote(91, velocity = 0.34)
+        playNote(96, velocity = 0.28)
     }
 
     private fun renderLoop() {

@@ -59,8 +59,17 @@ class SynthChartFeeder(
         tiles: MutableList<Tile>,
         nextTileId: () -> Long,
     ) {
+        spawnUpTo(horizon = horizon, tiles = tiles, startBottomY = 0.88f, nextTileId = nextTileId)
+    }
+
+    fun spawnUpTo(
+        horizon: Float,
+        tiles: MutableList<Tile>,
+        startBottomY: Float,
+        nextTileId: () -> Long,
+    ) {
         var highestTopY = if (tiles.isEmpty()) {
-            0.88f
+            startBottomY
         } else {
             var minTop = Float.POSITIVE_INFINITY
             for (i in tiles.indices) {
@@ -93,6 +102,7 @@ class SynthChartFeeder(
             isChord = event.isChord,
             holdPath = if (event.isLong) event.holdPath else emptyList(),
             countsTowardProgress = event.countsTowardMelodyProgress,
+            isGold = event.isGold,
         )
         tiles.add(tile)
 
@@ -265,8 +275,12 @@ class AudioChartFeeder(
         nextTimedBeatIndex = 0
     }
 
-    fun computeAudioLeadInSec(audioOffsetMs: Int, firstBeatTimeSec: Float = 0f): Float {
-        val visualSpeed = track.baseSpeed.coerceAtLeast(0.4f)
+    fun computeAudioLeadInSec(
+        audioOffsetMs: Int,
+        firstBeatTimeSec: Float = 0f,
+        highwaySpeed: Float = track.baseSpeed,
+    ): Float {
+        val visualSpeed = highwaySpeed.coerceAtLeast(0.4f)
         val offsetSec = audioOffsetMs / 1000f
         val standardLead = -((GameEngine.HIT_ZONE_Y / visualSpeed) + 0.25f)
         val topEntryForFirstBeat = firstBeatTimeSec + offsetSec - ((GameEngine.HIT_ZONE_Y + 0.08f) / visualSpeed)
@@ -294,11 +308,18 @@ class AudioChartFeeder(
 
     fun spawnForClock(
         effectiveClockSec: Float,
+        highwaySpeed: Float = track.baseSpeed,
         tiles: MutableList<Tile>,
         nextTileId: () -> Long,
     ) {
-        spawnUpTo(
-            horizon = effectiveClockSec + GameEngine.AUDIO_LOOKAHEAD_SEC,
+        val lookahead = maxOf(
+            GameEngine.AUDIO_LOOKAHEAD_SEC,
+            1.5f / highwaySpeed.coerceAtLeast(0.3f),
+        )
+        spawnAtClockHorizon(
+            effectiveClockSec = effectiveClockSec,
+            horizon = effectiveClockSec + lookahead,
+            highwaySpeed = highwaySpeed,
             tiles = tiles,
             nextTileId = nextTileId,
         )
@@ -309,16 +330,31 @@ class AudioChartFeeder(
         tiles: MutableList<Tile>,
         nextTileId: () -> Long,
     ) {
-        val effectiveClockSec = horizon - GameEngine.AUDIO_LOOKAHEAD_SEC
+        spawnAtClockHorizon(
+            effectiveClockSec = horizon - GameEngine.AUDIO_LOOKAHEAD_SEC,
+            horizon = horizon,
+            highwaySpeed = track.baseSpeed,
+            tiles = tiles,
+            nextTileId = nextTileId,
+        )
+    }
+
+    private fun spawnAtClockHorizon(
+        effectiveClockSec: Float,
+        horizon: Float,
+        highwaySpeed: Float,
+        tiles: MutableList<Tile>,
+        nextTileId: () -> Long,
+    ) {
         val beats = track.timedNotes
-        val visualSpeed = track.baseSpeed.coerceAtLeast(0.4f)
+        val visualSpeed = highwaySpeed.coerceAtLeast(0.4f)
 
         while (nextTimedBeatIndex < beats.size && beats[nextTimedBeatIndex].timeSec <= horizon) {
             val note = beats[nextTimedBeatIndex++]
             val height = if (note.isLong) {
                 (note.durationSec * visualSpeed).coerceIn(
-                    GameEngine.BASE_TILE_HEIGHT * 1.45f,
-                    GameEngine.BASE_TILE_HEIGHT * 2.5f,
+                    GameEngine.BASE_TILE_HEIGHT * 1.35f,
+                    GameEngine.BASE_TILE_HEIGHT * 5.0f,
                 )
             } else {
                 GameEngine.BASE_TILE_HEIGHT
@@ -340,6 +376,7 @@ class AudioChartFeeder(
                         beatTimeSec = note.timeSec,
                         beatDurationSec = 0f,
                         countsTowardProgress = countsPrimary,
+                        isGold = note.isGold,
                     )
                 )
                 tiles.add(
@@ -371,6 +408,7 @@ class AudioChartFeeder(
                         beatDurationSec = if (note.isLong) note.durationSec else 0f,
                         holdPath = if (note.isLong) note.holdPath else emptyList(),
                         countsTowardProgress = countsPrimary,
+                        isGold = note.isGold && !note.isAccompaniment,
                     )
                 )
             }

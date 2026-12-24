@@ -29,6 +29,7 @@ data class StoredBeatNote(
     @SerialName("c") val isChord: Boolean = false,
     @SerialName("cl") val chordLane: Int = -1,
     @SerialName("acc") val isAccompaniment: Boolean = false,
+    @SerialName("g") val isGold: Boolean = false,
 )
 
 @Serializable
@@ -41,6 +42,11 @@ data class StoredTrack(
     val durationSec: Float,
     val beatmapVersion: Int = 1,
     val timedNotes: List<StoredBeatNote> = emptyList(),
+    val albumArtPath: String? = null,
+    val albumPrimaryArgb: Int? = null,
+    val albumSecondaryArgb: Int? = null,
+    val albumBgTintArgb: Int? = null,
+    val albumArtChecked: Boolean = false,
 )
 
 @Serializable

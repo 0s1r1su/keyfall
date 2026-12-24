@@ -107,27 +107,50 @@ fun GameTopHud(
             }
         }
 
-        if (engine.isPlaylistMode) {
+        if (engine.isPlaylistMode || engine.chillMode) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 8.dp),
-                horizontalArrangement = Arrangement.Center,
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
             ) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = colors.card.copy(alpha = 0.90f),
-                    border = BorderStroke(1.dp, colors.hairline),
-                ) {
-                    Text(
-                        text = "${engine.playlistIndex + 1}/${engine.playlistTotal} · ${engine.track.title}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                    )
+                if (engine.isPlaylistMode) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.card.copy(alpha = 0.90f),
+                        border = BorderStroke(1.dp, if (engine.isMarathonMode) colors.gold.copy(alpha = 0.5f) else colors.hairline),
+                    ) {
+                        val pillText = if (engine.isMarathonMode) {
+                            "∞ МАРАФОН · ${engine.track.title}"
+                        } else {
+                            "${engine.playlistIndex + 1}/${engine.playlistTotal} · ${engine.track.title}"
+                        }
+                        Text(
+                            text = pillText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                if (engine.chillMode) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.okSoft.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, colors.ok.copy(alpha = 0.45f)),
+                    ) {
+                        Text(
+                            text = "CHILL",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = colors.ok,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
                 }
             }
         }
@@ -191,9 +214,28 @@ fun GameTopHud(
                         )
                     }
                 }
+                if (engine.phase == GamePhase.PLAYING && (engine.feverBarProgress > 0.01f || engine.isFever)) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 5.dp)
+                            .size(width = 76.dp, height = 3.dp)
+                            .background(colors.hairline.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(if (engine.isFever) 1f else engine.feverBarProgress.coerceIn(0f, 1f))
+                                .height(3.dp)
+                                .background(
+                                    color = if (engine.isFever) colors.gold else colors.accent,
+                                    shape = RoundedCornerShape(999.dp),
+                                )
+                        )
+                    }
+                }
             }
 
             Surface(
+                onClick = { engine.cycleHighwaySpeedMultiplier() },
                 shape = RoundedCornerShape(999.dp),
                 color = if (engine.isEndlessMode) colors.accentSoft.copy(alpha = 0.95f) else colors.card.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, if (engine.isEndlessMode) colors.accent.copy(alpha = 0.4f) else colors.hairline),

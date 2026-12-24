@@ -9,6 +9,11 @@ import com.keyfall.app.data.TrackRank
  * Owns gameplay scoring, combo, multiplier, Fever status, hit accuracy, and rank calculation.
  */
 class ScoreKeeper {
+    companion object {
+        const val FEVER_THRESHOLD = 25
+        const val MAX_RECORDED_HIT_OFFSETS = 600
+    }
+
     var score by mutableIntStateOf(0)
         private set
 
@@ -24,17 +29,44 @@ class ScoreKeeper {
     var totalHits by mutableIntStateOf(0)
         private set
 
+    var missCount by mutableIntStateOf(0)
+        private set
+
+    var feverCharge by mutableIntStateOf(0)
+        private set
+
+    var goldHits by mutableIntStateOf(0)
+        private set
+
     var primaryHitCount: Int = 0
         private set
 
     var lastTapEnteredFever: Boolean = false
         private set
 
+    private val _hitOffsetsMs = ArrayList<Float>(MAX_RECORDED_HIT_OFFSETS)
+    private var hitOffsetSumMs: Double = 0.0
+    private var hitOffsetSampleCount: Int = 0
+
+    val hitOffsetsMs: List<Float> get() = _hitOffsetsMs
+
+    val averageHitOffsetMs: Float
+        get() = if (hitOffsetSampleCount > 0) (hitOffsetSumMs / hitOffsetSampleCount).toFloat() else 0f
+
+    val feverBarProgress: Float
+        get() = (feverCharge.coerceIn(0, FEVER_THRESHOLD)) / FEVER_THRESHOLD.toFloat()
+
+    val isFullCombo: Boolean
+        get() = totalHits > 0 && missCount == 0
+
+    val isAllPerfect: Boolean
+        get() = isFullCombo && perfectHits == totalHits
+
     val multiplier: Int
         get() = when {
-            combo >= 50 -> 4
-            combo >= 25 -> 3
-            combo >= 10 -> 2
+            combo >= 50 || feverCharge >= 50 -> 4
+            combo >= FEVER_THRESHOLD || feverCharge >= FEVER_THRESHOLD -> 3
+            combo >= 10 || feverCharge >= 12 -> 2
             else -> 1
         }
 
@@ -50,39 +82,80 @@ class ScoreKeeper {
         maxCombo = 0
         perfectHits = 0
         totalHits = 0
+        missCount = 0
+        feverCharge = 0
+        goldHits = 0
         primaryHitCount = 0
         lastTapEnteredFever = false
+        _hitOffsetsMs.clear()
+        hitOffsetSumMs = 0.0
+        hitOffsetSampleCount = 0
     }
 
     fun resetPrimaryHitCountForNextTrack() {
         primaryHitCount = 0
     }
 
-    fun registerTapHit(isPerfect: Boolean, countsTowardProgress: Boolean): Int {
+    fun registerTapHit(
+        isPerfect: Boolean,
+        countsTowardProgress: Boolean,
+        isGold: Boolean = false,
+        hitOffsetMs: Float? = null,
+    ): Int {
         val wasFever = isFever
         combo++
         totalHits++
+        feverCharge += if (isGold) 2 else 1
+        if (isGold) goldHits++
         if (countsTowardProgress) {
             primaryHitCount++
         }
         if (combo > maxCombo) maxCombo = combo
         if (isPerfect) perfectHits++
 
+        if (hitOffsetMs != null && hitOffsetMs.isFinite()) {
+            val clamped = hitOffsetMs.coerceIn(-150f, 150f)
+            hitOffsetSumMs += clamped
+            hitOffsetSampleCount++
+            if (_hitOffsetsMs.size >= MAX_RECORDED_HIT_OFFSETS) {
+                // Reservoir-style thinning only for marathon 10+ minute sessions
+                val replaceIdx = hitOffsetSampleCount % MAX_RECORDED_HIT_OFFSETS
+                _hitOffsetsMs[replaceIdx] = clamped
+            } else {
+                _hitOffsetsMs.add(clamped)
+            }
+        }
+
         lastTapEnteredFever = !wasFever && isFever
         val basePoints = if (isPerfect) 2 else 1
-        val earned = basePoints * multiplier
+        val goldMultiplier = if (isGold) 2 else 1
+        val earned = basePoints * multiplier * goldMultiplier
         score += earned
         return earned
     }
 
-    fun addHoldTickBonus(): Int {
-        val pts = multiplier
+    fun registerChillMiss() {
+        combo = 0
+        feverCharge = 0
+        missCount++
+        lastTapEnteredFever = false
+    }
+
+    fun recordFatalMiss() {
+        missCount++
+        combo = 0
+        feverCharge = 0
+        lastTapEnteredFever = false
+    }
+
+    fun addHoldTickBonus(isGold: Boolean = false): Int {
+        val pts = multiplier * (if (isGold) 2 else 1)
         score += pts
         return pts
     }
 
-    fun addHoldCompletionBonus(): Int {
-        val pts = 2 * multiplier
+    fun addHoldCompletionBonus(isGold: Boolean = false): Int {
+        val pts = 2 * multiplier * (if (isGold) 2 else 1)
         score += pts
         return pts
     }

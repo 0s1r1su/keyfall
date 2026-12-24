@@ -27,6 +27,17 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+enum class FocusBand {
+    LOW,
+    MID,
+    HIGH,
+}
+
+internal data class MultibandOnsetAnalysis(
+    val combinedFlux: FloatArray,
+    val frameFocus: Array<FocusBand>,
+)
+
 @Immutable
 data class TimedBeatNote(
     val timeSec: Float,
@@ -36,6 +47,7 @@ data class TimedBeatNote(
     val isChord: Boolean = false,
     val chordLane: Int = -1,
     val isAccompaniment: Boolean = false,
+    val isGold: Boolean = false,
 ) {
     val isLong: Boolean get() = durationSec >= 0.38f
     val hasSlant: Boolean get() = holdPath.size >= 2 && holdPath.any { it.lane != holdPath.first().lane }
@@ -44,6 +56,7 @@ data class TimedBeatNote(
 data class AnalyzedBeatmap(
     val durationSec: Float,
     val notes: List<TimedBeatNote>,
+    val spectrum: AudioSpectrumTimeline? = null,
 )
 
 data class TempoEstimate(
@@ -71,7 +84,9 @@ object AudioBeatAnalyzer {
     private const val BASS_CUTOFF_HZ = 220.0
     private const val MID_CUTOFF_HZ = 2200.0
     private const val QUANTIZE_TOLERANCE_SEC = 0.040f
+    private const val DOWNBEAT_QUANTIZE_TOLERANCE_SEC = 0.048f
     private const val MIN_TEMPO_CONFIDENCE = 1.35f
+    private const val PHRASE_SWITCH_HYSTERESIS = 1.28f
 
     private data class CandidatePeak(
         val frame: Int,
@@ -141,10 +156,20 @@ object AudioBeatAnalyzer {
                 high = accumulator.highEnergies,
                 difficulty = difficulty,
                 frameMs = FRAME_MS,
+                binFluxBass = accumulator.binFluxBass,
+                binFluxMid = accumulator.binFluxMid,
+                binFluxHigh = accumulator.binFluxHigh,
+            )
+
+            val spectrum = AudioSpectrumTimeline.fromRawBandEnergies(
+                rawBass = accumulator.fftBassEnergies,
+                rawMid = accumulator.fftMidEnergies,
+                rawHigh = accumulator.fftHighEnergies,
+                frameMs = FRAME_MS,
             )
 
             onProgress(1.0f)
-            return beatmap
+            return beatmap.copy(spectrum = spectrum)
         } finally {
             extractor.release()
         }
@@ -158,32 +183,31 @@ object AudioBeatAnalyzer {
         val bassEnergies = ArrayList<Float>(10_000)
         val midEnergies = ArrayList<Float>(10_000)
         val highEnergies = ArrayList<Float>(10_000)
+        val binFluxBass = ArrayList<Float>(10_000)
+        val binFluxMid = ArrayList<Float>(10_000)
+        val binFluxHigh = ArrayList<Float>(10_000)
+        val fftBassEnergies = ArrayList<Float>(10_000)
+        val fftMidEnergies = ArrayList<Float>(10_000)
+        val fftHighEnergies = ArrayList<Float>(10_000)
+
+        private val fft = FftProcessor(1024)
+        private val ringSamples = FloatArray(1024)
+        private val orderedWindow = FloatArray(1024)
+        private var ringWritePos = 0
+        private val linearBandsScratch = FloatArray(3)
+        private val fluxBandsScratch = FloatArray(3)
+        private val logAgcScratch = FloatArray(3)
 
         var samplesPerFrame: Int = (sampleRate * FRAME_MS / 1000).coerceAtLeast(128)
         var maxSamples: Long = (MAX_ANALYZE_SEC * sampleRate).toLong()
         var totalDecodedSamples: Long = 0L
 
-        private var lpBassAlpha: Float = computeLpAlpha(sampleRate, BASS_CUTOFF_HZ)
-        private var lpMidAlpha: Float = computeLpAlpha(sampleRate, MID_CUTOFF_HZ)
-        private var lpBassState: Float = 0f
-        private var lpMidState: Float = 0f
         private var frameCount: Int = 0
-        private var bassSqSum: Double = 0.0
-        private var midSqSum: Double = 0.0
-        private var highSqSum: Double = 0.0
-
-        private fun computeLpAlpha(sr: Int, cutoffHz: Double): Float {
-            val dt = 1.0 / sr.coerceAtLeast(1)
-            val rc = 1.0 / (2.0 * PI * cutoffHz)
-            return (dt / (rc + dt)).toFloat()
-        }
 
         fun updateFormat(outFmt: MediaFormat) {
             if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(1)
                 samplesPerFrame = (sampleRate * FRAME_MS / 1000).coerceAtLeast(128)
-                lpBassAlpha = computeLpAlpha(sampleRate, BASS_CUTOFF_HZ)
-                lpMidAlpha = computeLpAlpha(sampleRate, MID_CUTOFF_HZ)
                 maxSamples = (MAX_ANALYZE_SEC * sampleRate).toLong()
             }
             if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
@@ -209,25 +233,33 @@ object AudioBeatAnalyzer {
                 mono /= channels
                 byteOffset += bytesPerFrame
 
-                lpBassState += lpBassAlpha * (mono - lpBassState)
-                lpMidState += lpMidAlpha * (mono - lpMidState)
-                val bass = lpBassState
-                val mid = lpMidState - lpBassState
-                val high = mono - lpMidState
-
-                bassSqSum += (bass * bass).toDouble()
-                midSqSum += (mid * mid).toDouble()
-                highSqSum += (high * high).toDouble()
+                ringSamples[ringWritePos] = mono
+                ringWritePos = (ringWritePos + 1) and 1023
                 frameCount++
                 totalDecodedSamples++
 
                 if (frameCount >= samplesPerFrame) {
-                    bassEnergies.add(sqrt(bassSqSum / frameCount).toFloat())
-                    midEnergies.add(sqrt(midSqSum / frameCount).toFloat())
-                    highEnergies.add(sqrt(highSqSum / frameCount).toFloat())
-                    bassSqSum = 0.0
-                    midSqSum = 0.0
-                    highSqSum = 0.0
+                    val tailCount = 1024 - ringWritePos
+                    System.arraycopy(ringSamples, ringWritePos, orderedWindow, 0, tailCount)
+                    if (ringWritePos > 0) {
+                        System.arraycopy(ringSamples, 0, orderedWindow, tailCount, ringWritePos)
+                    }
+                    fft.analyzeMultibandFlux(
+                        samples = orderedWindow,
+                        sampleRate = sampleRate,
+                        outLinearBands = linearBandsScratch,
+                        outFluxBands = fluxBandsScratch,
+                        outLogAgcBands = logAgcScratch,
+                    )
+                    bassEnergies.add(linearBandsScratch[0])
+                    midEnergies.add(linearBandsScratch[1])
+                    highEnergies.add(linearBandsScratch[2])
+                    binFluxBass.add(fluxBandsScratch[0])
+                    binFluxMid.add(fluxBandsScratch[1])
+                    binFluxHigh.add(fluxBandsScratch[2])
+                    fftBassEnergies.add(logAgcScratch[0])
+                    fftMidEnergies.add(logAgcScratch[1])
+                    fftHighEnergies.add(logAgcScratch[2])
                     frameCount = 0
                 }
             }
@@ -395,6 +427,194 @@ object AudioBeatAnalyzer {
             flux[i] = (dBass * 1.30f + dMid * 1.05f + dHigh * 0.90f) / maxEnergy
         }
         return flux
+    }
+
+    /**
+     * Computes phrase-level dominant instrument focus ([FocusBand.LOW], [FocusBand.MID], [FocusBand.HIGH])
+     * across 4–8 bar musical phrases with [PHRASE_SWITCH_HYSTERESIS] so the chart never hops
+     * chaotically between drums, lead/vocal, and hi-hats inside a single bar or phrase.
+     */
+    internal fun computePhraseFocusBands(
+        fluxLow: FloatArray,
+        fluxMid: FloatArray,
+        fluxHigh: FloatArray,
+        bass: List<Float>,
+        mid: List<Float>,
+        high: List<Float>,
+        phraseFrames: Int,
+    ): Array<FocusBand> {
+        val n = minOf(fluxLow.size, fluxMid.size, fluxHigh.size, bass.size, mid.size, high.size)
+        if (n == 0) return emptyArray()
+        val safePhraseLen = phraseFrames.coerceIn(40, max(40, n))
+        val out = Array(n) { FocusBand.LOW }
+
+        var activeFocus = FocusBand.LOW
+        var initialized = false
+        var start = 0
+        while (start < n) {
+            val end = minOf(n, start + safePhraseLen)
+            var lowFluxSum = 0.0
+            var midFluxSum = 0.0
+            var highFluxSum = 0.0
+            var lowEnergySum = 0.0
+            var midEnergySum = 0.0
+            var highEnergySum = 0.0
+
+            for (i in start until end) {
+                lowFluxSum += fluxLow[i]
+                midFluxSum += fluxMid[i]
+                highFluxSum += fluxHigh[i]
+                lowEnergySum += bass[i]
+                midEnergySum += mid[i]
+                highEnergySum += high[i]
+            }
+
+            val len = (end - start).coerceAtLeast(1)
+            val scoreLow = ((lowFluxSum * 1.20 + lowEnergySum * 0.08) / len).toFloat()
+            val scoreMid = ((midFluxSum * 1.20 + midEnergySum * 0.08) / len).toFloat()
+            val scoreHigh = ((highFluxSum * 0.92 + highEnergySum * 0.05) / len).toFloat()
+
+            fun scoreOf(band: FocusBand): Float = when (band) {
+                FocusBand.LOW -> scoreLow
+                FocusBand.MID -> scoreMid
+                FocusBand.HIGH -> scoreHigh
+            }
+
+            val bestBand = when {
+                scoreMid >= scoreLow && scoreMid >= scoreHigh -> FocusBand.MID
+                scoreLow >= scoreMid && scoreLow >= scoreHigh -> FocusBand.LOW
+                else -> FocusBand.HIGH
+            }
+            val bestScore = scoreOf(bestBand)
+
+            if (!initialized) {
+                activeFocus = bestBand
+                initialized = true
+            } else {
+                val curScore = scoreOf(activeFocus)
+                if (bestBand != activeFocus && bestScore > 0.005f && bestScore >= curScore * PHRASE_SWITCH_HYSTERESIS) {
+                    activeFocus = bestBand
+                }
+            }
+
+            for (i in start until end) {
+                out[i] = activeFocus
+            }
+            start = end
+        }
+        return out
+    }
+
+    /**
+     * Multiband spectral-flux onset detector with section-level band hysteresis.
+     */
+    internal fun computeMultibandOnsetAnalysis(
+        bass: List<Float>,
+        mid: List<Float>,
+        high: List<Float>,
+        difficulty: Difficulty = Difficulty.MEDIUM,
+        frameMs: Int = FRAME_MS,
+        precomputedFluxLow: List<Float>? = null,
+        precomputedFluxMid: List<Float>? = null,
+        precomputedFluxHigh: List<Float>? = null,
+        tempoPeriodFrames: Float? = null,
+    ): MultibandOnsetAnalysis {
+        val n = minOf(bass.size, mid.size, high.size)
+        if (n < 2) return MultibandOnsetAnalysis(FloatArray(0), emptyArray())
+
+        val fluxLow = FloatArray(n)
+        val fluxMid = FloatArray(n)
+        val fluxHigh = FloatArray(n)
+
+        val fl = precomputedFluxLow
+        val fm = precomputedFluxMid
+        val fh = precomputedFluxHigh
+        val useBinFlux = fl != null &&
+            fm != null &&
+            fh != null &&
+            fl.size >= n &&
+            fm.size >= n &&
+            fh.size >= n
+
+        if (useBinFlux) {
+            var maxBinTotal = 0.0001f
+            for (i in 0 until n) {
+                val total = fl[i] + fm[i] + fh[i]
+                if (total > maxBinTotal) maxBinTotal = total
+            }
+            for (i in 0 until n) {
+                fluxLow[i] = fl[i] / maxBinTotal
+                fluxMid[i] = fm[i] / maxBinTotal
+                fluxHigh[i] = fh[i] / maxBinTotal
+            }
+        } else {
+            var maxEnergy = 0.0001f
+            for (i in 0 until n) {
+                val e = bass[i] + mid[i] + high[i]
+                if (e > maxEnergy) maxEnergy = e
+            }
+            for (i in 1 until n) {
+                fluxLow[i] = max(0f, bass[i] - bass[i - 1]) / maxEnergy
+                fluxMid[i] = max(0f, mid[i] - mid[i - 1]) / maxEnergy
+                fluxHigh[i] = max(0f, high[i] - high[i - 1]) / maxEnergy
+            }
+        }
+
+        val safeFrameMs = frameMs.coerceAtLeast(1)
+        val frameSec = safeFrameMs / 1000f
+        // Phrase length: 4 bars (16 beats) at estimated BPM, or ~8s (4 bars @ 120 BPM) fallback,
+        // scaled down for short tracks so multi-section tests still resolve phrase changes cleanly.
+        val fourBarsFrames = if (tempoPeriodFrames != null && tempoPeriodFrames.isFinite() && tempoPeriodFrames > 2f) {
+            (tempoPeriodFrames * 16f).roundToInt().coerceIn(200, 500)
+        } else {
+            (8.0f / frameSec).roundToInt().coerceIn(200, 500)
+        }
+        val phraseFrames = if (n < fourBarsFrames * 2) {
+            (n / 3).coerceAtLeast(100)
+        } else {
+            fourBarsFrames
+        }
+
+        val frameFocus = computePhraseFocusBands(
+            fluxLow = fluxLow,
+            fluxMid = fluxMid,
+            fluxHigh = fluxHigh,
+            bass = bass,
+            mid = mid,
+            high = high,
+            phraseFrames = phraseFrames,
+        )
+
+        val combined = FloatArray(n)
+        val allowSecondaryFills = difficulty == Difficulty.HARD
+        for (i in 1 until n) {
+            val fL = fluxLow[i]
+            val fM = fluxMid[i]
+            val fH = fluxHigh[i]
+            combined[i] = when (frameFocus[i]) {
+                FocusBand.LOW -> {
+                    val secMidW = if (allowSecondaryFills) 0.65f else 0.45f
+                    val secHighW = if (allowSecondaryFills) 0.45f else 0.25f
+                    // Anti-jump gate: suppress isolated weak mid/high wiggles when kick/bass is silent
+                    val strayMidOnly = !allowSecondaryFills && fL < 0.015f && fM > fL * 2.5f && fM < 0.14f
+                    val gate = if (strayMidOnly) 0.42f else 1.0f
+                    (fL * 1.45f + fM * secMidW + fH * secHighW) * gate
+                }
+                FocusBand.MID -> {
+                    val secLowW = if (allowSecondaryFills) 0.60f else 0.42f
+                    val secHighW = if (allowSecondaryFills) 0.40f else 0.25f
+                    val strayLowOnly = !allowSecondaryFills && fM < 0.015f && fL > fM * 2.5f && fL < 0.14f
+                    val gate = if (strayLowOnly) 0.42f else 1.0f
+                    (fM * 1.50f + fL * secLowW + fH * secHighW) * gate
+                }
+                FocusBand.HIGH -> {
+                    val secMidW = if (allowSecondaryFills) 0.58f else 0.45f
+                    val secLowW = if (allowSecondaryFills) 0.55f else 0.40f
+                    fH * 1.40f + fM * secMidW + fL * secLowW
+                }
+            }
+        }
+        return MultibandOnsetAnalysis(combinedFlux = combined, frameFocus = frameFocus)
     }
 
     /**
@@ -569,6 +789,9 @@ object AudioBeatAnalyzer {
         difficulty: Difficulty,
         frameMs: Int = FRAME_MS,
         baseSpeed: Float = ChartGenerator.defaultAudioBaseSpeed(difficulty),
+        binFluxBass: List<Float>? = null,
+        binFluxMid: List<Float>? = null,
+        binFluxHigh: List<Float>? = null,
     ): AnalyzedBeatmap {
         val chartDurationSec = clampAnalyzedDurationSec(
             totalDecodedSamples = totalDecodedSamples,
@@ -583,12 +806,15 @@ object AudioBeatAnalyzer {
             durationSec = chartDurationSec,
             frameMs = frameMs,
             baseSpeed = baseSpeed,
+            binFluxBass = binFluxBass,
+            binFluxMid = binFluxMid,
+            binFluxHigh = binFluxHigh,
         )
         return AnalyzedBeatmap(durationSec = chartDurationSec, notes = notes)
     }
 
     /**
-     * Pure-Kotlin beatmap extraction seam from 3-band per-frame RMS energies.
+     * Pure-Kotlin beatmap extraction seam from 3-band spectral energies & optional per-bin FFT flux.
      * Can be unit-tested on JVM without Android MediaExtractor/MediaCodec.
      */
     fun extractNotesFromBandEnergies(
@@ -599,6 +825,9 @@ object AudioBeatAnalyzer {
         durationSec: Float,
         frameMs: Int = FRAME_MS,
         baseSpeed: Float = ChartGenerator.defaultAudioBaseSpeed(difficulty),
+        binFluxBass: List<Float>? = null,
+        binFluxMid: List<Float>? = null,
+        binFluxHigh: List<Float>? = null,
     ): List<TimedBeatNote> {
         val safeFrameMs = frameMs.coerceAtLeast(1)
         val frameSec = safeFrameMs / 1000f
@@ -625,7 +854,21 @@ object AudioBeatAnalyzer {
             if (e > maxEnergy) maxEnergy = e
         }
 
-        val flux = computeOnsetFlux(boundedBass, boundedMid, boundedHigh)
+        val tempoFlux = computeOnsetFlux(boundedBass, boundedMid, boundedHigh)
+        val tempo = estimateTempoAndPhase(tempoFlux, safeFrameMs)
+
+        val multiband = computeMultibandOnsetAnalysis(
+            bass = boundedBass,
+            mid = boundedMid,
+            high = boundedHigh,
+            difficulty = difficulty,
+            frameMs = safeFrameMs,
+            precomputedFluxLow = binFluxBass?.let { if (it.size >= n) it.subList(0, n) else null },
+            precomputedFluxMid = binFluxMid?.let { if (it.size >= n) it.subList(0, n) else null },
+            precomputedFluxHigh = binFluxHigh?.let { if (it.size >= n) it.subList(0, n) else null },
+            tempoPeriodFrames = tempo?.periodFrames,
+        )
+        val flux = multiband.combinedFlux
 
         val halfWin = (500 / safeFrameMs).coerceAtLeast(10)
         val sensitivity = when (difficulty) {
@@ -668,12 +911,12 @@ object AudioBeatAnalyzer {
             }
         }
 
-        val tempo = estimateTempoAndPhase(flux, safeFrameMs)
         var selectedPeaks = ArrayList<SelectedPeak>(candidates.size)
 
         if (tempo != null && candidates.size >= 8) {
             val beatSec = 60f / tempo.bpm
             val phaseSec = tempo.phaseFrames * frameSec
+            val step1 = beatSec
             val step2 = beatSec * 0.5f
             val step4 = beatSec * 0.25f
             val minGapSec = (minGapFrames * frameSec - 0.002f).coerceAtLeast(0.01f)
@@ -683,6 +926,10 @@ object AudioBeatAnalyzer {
             for (cand in candidates) {
                 val rawTimeSec = cand.frame * frameSec
                 val fluxVal = flux[cand.frame]
+
+                val k1 = ((rawTimeSec - phaseSec) / step1).roundToInt()
+                val grid1 = phaseSec + k1 * step1
+                val dist1 = abs(rawTimeSec - grid1)
 
                 val k2 = ((rawTimeSec - phaseSec) / step2).roundToInt()
                 val grid2 = phaseSec + k2 * step2
@@ -694,12 +941,16 @@ object AudioBeatAnalyzer {
 
                 when (difficulty) {
                     Difficulty.EASY -> {
-                        if (dist2 <= QUANTIZE_TOLERANCE_SEC && grid2 in 0.04f..maxValidTime) {
+                        if (dist1 <= DOWNBEAT_QUANTIZE_TOLERANCE_SEC && grid1 in 0.04f..maxValidTime) {
+                            quantized.add(SelectedPeak(cand.frame, grid1, fluxVal))
+                        } else if (dist2 <= QUANTIZE_TOLERANCE_SEC && grid2 in 0.04f..maxValidTime) {
                             quantized.add(SelectedPeak(cand.frame, grid2, fluxVal))
                         }
                     }
                     Difficulty.MEDIUM, Difficulty.ENDLESS -> {
-                        if (dist2 <= QUANTIZE_TOLERANCE_SEC && grid2 in 0.04f..maxValidTime) {
+                        if (dist1 <= DOWNBEAT_QUANTIZE_TOLERANCE_SEC && grid1 in 0.04f..maxValidTime) {
+                            quantized.add(SelectedPeak(cand.frame, grid1, fluxVal))
+                        } else if (dist2 <= QUANTIZE_TOLERANCE_SEC && grid2 in 0.04f..maxValidTime) {
                             quantized.add(SelectedPeak(cand.frame, grid2, fluxVal))
                         } else if (dist4 <= QUANTIZE_TOLERANCE_SEC &&
                             fluxVal >= cand.threshold * 1.15f &&
@@ -805,12 +1056,41 @@ object AudioBeatAnalyzer {
         val maxHoldCheckFrames = (1.40f / frameSec).toInt().coerceAtLeast(20)
         val minInnerTapGapSec = maxOf(0.24f, minGapFrames * frameSec)
 
+        // Identify top ~10% salient energy+flux peaks (min 2.2s apart) as Gold 2x accent notes.
+        val isGoldPeak = BooleanArray(selectedPeaks.size)
+        if (selectedPeaks.size >= 8) {
+            var maxPeakFlux = 0.001f
+            for (p in selectedPeaks) {
+                if (p.fluxValue > maxPeakFlux) maxPeakFlux = p.fluxValue
+            }
+            val salience = FloatArray(selectedPeaks.size) { pIdx ->
+                val f = selectedPeaks[pIdx].frame
+                val eNorm = ((bass[f] + mid[f] + high[f]) / maxEnergy).coerceIn(0f, 1f)
+                val flNorm = (selectedPeaks[pIdx].fluxValue / maxPeakFlux).coerceIn(0f, 1f)
+                eNorm * 0.58f + flNorm * 0.42f
+            }
+            val sortedSal = salience.sortedArray()
+            val goldThresh = maxOf(
+                0.56f,
+                sortedSal[(sortedSal.size * 0.88f).toInt().coerceIn(0, sortedSal.lastIndex)],
+            )
+            var lastGoldTime = -3.0f
+            for (pIdx in 1 until selectedPeaks.size) {
+                val t = selectedPeaks[pIdx].timeSec
+                if (salience[pIdx] >= goldThresh && (t - lastGoldTime) >= 2.2f) {
+                    isGoldPeak[pIdx] = true
+                    lastGoldTime = t
+                }
+            }
+        }
+
         for (pIdx in selectedPeaks.indices) {
             if (absorbed[pIdx]) continue
 
             val peak = selectedPeaks[pIdx]
             val frame = peak.frame
             val timeSec = peak.timeSec
+            val peakGold = isGoldPeak[pIdx]
             val onsetEnergy = (bass[frame] + mid[frame] + high[frame]).coerceAtLeast(0.001f)
 
             var sustainedFrames = 0
@@ -870,6 +1150,7 @@ object AudioBeatAnalyzer {
                             timeSec = timeSec,
                             durationSec = holdDuration,
                             lane = preferredLanes[pIdx],
+                            isGold = peakGold,
                         )
                     )
                     for (qIdx in validAcc) {
@@ -889,6 +1170,7 @@ object AudioBeatAnalyzer {
                             timeSec = timeSec,
                             durationSec = 0f,
                             lane = preferredLanes[pIdx],
+                            isGold = peakGold,
                         )
                     )
                 }
@@ -898,6 +1180,7 @@ object AudioBeatAnalyzer {
                         timeSec = timeSec,
                         durationSec = 0f,
                         lane = preferredLanes[pIdx],
+                        isGold = peakGold,
                     )
                 )
             }

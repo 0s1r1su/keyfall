@@ -18,13 +18,17 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.keyfall.app.BuildConfig
 import com.keyfall.app.ui.AppViewModel
 import com.keyfall.app.ui.game.GameScreen
 import com.keyfall.app.ui.game.GameViewModel
 import com.keyfall.app.ui.home.HomeScreen
 import com.keyfall.app.ui.theme.AlabasterBg
+import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.KeyfallTheme
 import com.keyfall.app.ui.theme.NightBg
+import com.keyfall.app.ui.theme.WinterDayBg
+import com.keyfall.app.ui.theme.WinterNightBg
 import com.keyfall.app.util.AppLog
 
 class MainActivity : ComponentActivity() {
@@ -45,6 +49,16 @@ class MainActivity : ComponentActivity() {
             val gameVm: GameViewModel = viewModel()
             val uiState by vm.uiState.collectAsStateWithLifecycle()
 
+            val debugAutoStart = BuildConfig.DEBUG && intent?.getBooleanExtra("debug_auto_start", false) == true
+            val debugAutoPlay = BuildConfig.DEBUG && intent?.getBooleanExtra("debug_auto_play", false) == true
+            val debugAudioPath = if (BuildConfig.DEBUG) intent?.getStringExtra("debug_audio_path") else null
+
+            LaunchedEffect(debugAutoStart, debugAudioPath) {
+                if (debugAutoStart) {
+                    vm.launchDebugTrack(debugAudioPath)
+                }
+            }
+
             val audioPickerLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.OpenDocument()
             ) { uri ->
@@ -53,21 +67,31 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(uiState.darkTheme) {
+            LaunchedEffect(uiState.darkTheme, uiState.gameTheme) {
+                val barColor = when (uiState.gameTheme) {
+                    GameTheme.WINTER_HOLIDAY -> if (uiState.darkTheme) WinterNightBg else WinterDayBg
+                    GameTheme.NEON, GameTheme.ALBUM_ADAPTIVE -> if (uiState.darkTheme) NightBg else AlabasterBg
+                }
                 if (uiState.darkTheme) {
                     enableEdgeToEdge(
-                        statusBarStyle = SystemBarStyle.dark(NightBg.toArgb()),
-                        navigationBarStyle = SystemBarStyle.dark(NightBg.toArgb()),
+                        statusBarStyle = SystemBarStyle.dark(barColor.toArgb()),
+                        navigationBarStyle = SystemBarStyle.dark(barColor.toArgb()),
                     )
                 } else {
                     enableEdgeToEdge(
-                        statusBarStyle = SystemBarStyle.light(AlabasterBg.toArgb(), AlabasterBg.toArgb()),
-                        navigationBarStyle = SystemBarStyle.light(AlabasterBg.toArgb(), AlabasterBg.toArgb()),
+                        statusBarStyle = SystemBarStyle.light(barColor.toArgb(), barColor.toArgb()),
+                        navigationBarStyle = SystemBarStyle.light(barColor.toArgb(), barColor.toArgb()),
                     )
                 }
             }
 
-            KeyfallTheme(darkTheme = uiState.darkTheme) {
+            val outerAlbumPalette = uiState.activeLaunchConfig?.primaryTrack?.albumPalette
+
+            KeyfallTheme(
+                darkTheme = uiState.darkTheme,
+                gameTheme = uiState.gameTheme,
+                albumPalette = outerAlbumPalette,
+            ) {
                 BackHandler(enabled = uiState.activeLaunchConfig != null) {
                     gameVm.releaseEngine()
                     vm.exitGameToMenu()
@@ -95,12 +119,29 @@ class MainActivity : ComponentActivity() {
                             onToggleSound = vm::toggleSound,
                             onToggleHaptics = vm::toggleHaptics,
                             onToggleTheme = vm::toggleTheme,
+                            onCycleQuickGameTheme = vm::cycleQuickGameTheme,
+                            onSetGameTheme = vm::setGameTheme,
+                            onPlayHolidayBells = vm::playLobbyHolidayBells,
                             onTogglePreview = vm::togglePreview,
-                            onSelectTrack = vm::launchTrack,
+                            onSelectTrack = { track, speed, startEndless, chill ->
+                                vm.launchTrack(
+                                    track = track,
+                                    startSpeed = speed,
+                                    startInEndless = startEndless,
+                                    chillMode = chill,
+                                )
+                            },
                             onCreatePlaylist = vm::createPlaylist,
                             onUpdatePlaylist = vm::updatePlaylist,
                             onDeletePlaylist = vm::deletePlaylist,
-                            onLaunchPlaylist = vm::launchPlaylist,
+                            onLaunchPlaylist = { playlist, speed, chill, order ->
+                                vm.launchPlaylist(
+                                    playlist = playlist,
+                                    startSpeed = speed,
+                                    chillMode = chill,
+                                    playOrder = order,
+                                )
+                            },
                             onOpenUpdate = { info ->
                                 try {
                                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
@@ -123,6 +164,10 @@ class MainActivity : ComponentActivity() {
                             hapticsEnabled = uiState.hapticsEnabled,
                             audioOffsetMs = uiState.audioOffsetMs,
                             bestScoreBefore = bestBefore,
+                            darkTheme = uiState.darkTheme,
+                            gameTheme = uiState.gameTheme,
+                            onSetGameTheme = vm::setGameTheme,
+                            debugAutoPlay = debugAutoPlay,
                             onTrackCompleted = vm::onTrackCompleted,
                             onSaveScore = { score, maxCombo, rank, engine ->
                                 vm.saveGameResult(score, maxCombo, rank, engine, launchConfig)

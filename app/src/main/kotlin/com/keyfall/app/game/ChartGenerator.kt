@@ -1,5 +1,6 @@
 package com.keyfall.app.game
 
+import com.keyfall.app.audio.AudioSpectrumTimeline
 import com.keyfall.app.audio.TimedBeatNote
 import kotlin.math.abs
 import kotlin.random.Random
@@ -406,6 +407,7 @@ object ChartGenerator {
                             isLong = false,
                             preGapY = preGapY,
                             countsTowardMelodyProgress = true,
+                            isGold = !isFirstOrLast && (idx >= 8 && idx % 14 == 0),
                         )
                     )
                     prevChordLanes = emptySet()
@@ -416,6 +418,40 @@ object ChartGenerator {
         }
 
         return events
+    }
+
+    /**
+     * Marks strong peak notes inside drop windows (or highest combined energy frames) as Gold 2x accent tiles.
+     */
+    fun enrichGoldNotesFromSpectrum(
+        notes: List<TimedBeatNote>,
+        spectrum: AudioSpectrumTimeline,
+    ): List<TimedBeatNote> {
+        if (notes.size < 6) return notes
+        val bands = FloatArray(3)
+        val energies = FloatArray(notes.size)
+        for (i in notes.indices) {
+            spectrum.sampleAt(notes[i].timeSec, bands)
+            val dropBoost = spectrum.dropIntensityAt(notes[i].timeSec) * 0.75f
+            energies[i] = bands[0] * 0.45f + bands[1] * 0.35f + bands[2] * 0.20f + dropBoost
+        }
+        val primaryIndices = notes.indices.filter { idx -> idx > 0 && !notes[idx].isAccompaniment && !notes[idx].isChord }
+        if (primaryIndices.isEmpty()) return notes
+        val sortedE = primaryIndices.map { energies[it] }.sorted()
+        val threshold = maxOf(0.45f, sortedE[(sortedE.size * 0.85f).toInt().coerceIn(0, sortedE.lastIndex)])
+        val goldMask = BooleanArray(notes.size)
+        var lastGoldSec = -3.0f
+        for (idx in primaryIndices) {
+            val t = notes[idx].timeSec
+            val inDrop = spectrum.dropIntensityAt(t) >= 0.30f
+            if ((inDrop || energies[idx] >= threshold) && (t - lastGoldSec) >= 2.2f) {
+                goldMask[idx] = true
+                lastGoldSec = t
+            }
+        }
+        return notes.mapIndexed { idx, note ->
+            if (goldMask[idx]) note.copy(isGold = true) else note
+        }
     }
 
     /**

@@ -2,9 +2,12 @@ package com.keyfall.app.audio
 
 import com.keyfall.app.game.ChartGenerator
 import com.keyfall.app.game.Difficulty
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.PI
+import kotlin.math.sin
 
 class AudioBeatAnalyzerChartTest {
 
@@ -323,5 +326,111 @@ class AudioBeatAnalyzerChartTest {
         for (i in 0 until notes.lastIndex) {
             assertTrue("Note times must be non-decreasing", notes[i].timeSec <= notes[i + 1].timeSec)
         }
+    }
+
+    @Test
+    fun phraseFocusHysteresis_preventsChaoticJumpingOnBriefBurstAndSwitchesOnSustainedSolo() {
+        val frames = 1200 // 24 seconds at 20ms/frame (3 phrases of ~8s / 400 frames)
+        val bass = MutableList(frames) { 0.03f }
+        val mid = MutableList(frames) { 0.02f }
+        val high = MutableList(frames) { 0.01f }
+
+        // Phrase 1 (0..8s, frames 0..400): strong 120 BPM kick/bass groove every 25 frames (0.5s)
+        var f = 15
+        while (f < 400) {
+            bass[f] = 0.90f
+            bass[f + 1] = 0.62f
+            f += 25
+        }
+        // Inject brief off-beat stray vocal/mid wiggles inside Phrase 1 (should NOT break LOW focus)
+        for (strayFrame in listOf(103, 128, 228)) {
+            mid[strayFrame] = 0.14f
+        }
+
+        // Phrase 2 (8..16s, frames 400..800): sustained lead/vocal solo in MID (250..4000 Hz)
+        f = 415
+        while (f < 800) {
+            mid[f] = 0.88f
+            mid[f + 1] = 0.60f
+            bass[f] = 0.08f
+            f += 25
+        }
+
+        // Phrase 3 (16..24s, frames 800..1200): return to strong LOW groove with minor mid bleed
+        f = 815
+        while (f < 1185) {
+            bass[f] = 0.92f
+            bass[f + 1] = 0.65f
+            mid[f] = 0.22f
+            f += 25
+        }
+
+        val analysis = AudioBeatAnalyzer.computeMultibandOnsetAnalysis(
+            bass = bass,
+            mid = mid,
+            high = high,
+            difficulty = Difficulty.MEDIUM,
+            frameMs = 20,
+            tempoPeriodFrames = 25f, // 120 BPM -> 4 bars = 400 frames
+        )
+
+        // Phrase 1 stays locked on LOW despite brief stray mid wiggles
+        val phrase1MidCount = (50 until 380).count { analysis.frameFocus[it] == FocusBand.MID }
+        assertEquals("Phrase 1 must stay focused on LOW", 0, phrase1MidCount)
+        assertEquals(FocusBand.LOW, analysis.frameFocus[200])
+
+        // Phrase 2 switches cleanly to MID for the sustained solo
+        val phrase2MidCount = (420 until 780).count { analysis.frameFocus[it] == FocusBand.MID }
+        assertTrue("Phrase 2 must switch focus to MID solo, got $phrase2MidCount/360", phrase2MidCount >= 320)
+
+        // Phrase 3 returns to LOW
+        assertEquals(FocusBand.LOW, analysis.frameFocus[1000])
+
+        // Generated notes should stay rhythmic across all 3 phrases without stray off-beat vocal misfires
+        val notes = AudioBeatAnalyzer.extractNotesFromBandEnergies(
+            bass = bass,
+            mid = mid,
+            high = high,
+            difficulty = Difficulty.MEDIUM,
+            durationSec = 24f,
+            frameMs = 20,
+        )
+        assertTrue("Expected notes across all 3 phrases, got ${notes.size}", notes.size >= 36)
+        // Stray mid wiggle at 103*0.02=2.06s (between beats 1.80s and 2.30s) must be suppressed
+        assertTrue(
+            "Stray weak off-beat mid wiggle at ~2.06s should not spawn an off-rhythm note",
+            notes.none { it.timeSec in 1.98f..2.14f },
+        )
+    }
+
+    @Test
+    fun multibandFftSpectralFlux_separatesLowMidHighBandsAcrossFrequencies() {
+        val fft = FftProcessor(1024)
+        val sr = 44100
+        val silence = FloatArray(1024)
+        val lin = FloatArray(3)
+        val flux = FloatArray(3)
+
+        fun tone(freqHz: Float): FloatArray = FloatArray(1024) { i ->
+            sin(2.0 * PI * freqHz * i / sr).toFloat() * 0.8f
+        }
+
+        // Baseline silence -> 90 Hz bass onset
+        fft.resetAgc()
+        fft.analyzeMultibandFlux(silence, sr, lin, flux)
+        fft.analyzeMultibandFlux(tone(90f), sr, lin, flux)
+        assertTrue("90 Hz onset flux should peak in LOW (20-250 Hz): ${flux.toList()}", flux[0] > flux[1] && flux[0] > flux[2])
+
+        // Baseline silence -> 1200 Hz mid onset
+        fft.resetAgc()
+        fft.analyzeMultibandFlux(silence, sr, lin, flux)
+        fft.analyzeMultibandFlux(tone(1200f), sr, lin, flux)
+        assertTrue("1200 Hz onset flux should peak in MID (250-4000 Hz): ${flux.toList()}", flux[1] > flux[0] && flux[1] > flux[2])
+
+        // Baseline silence -> 6500 Hz high onset
+        fft.resetAgc()
+        fft.analyzeMultibandFlux(silence, sr, lin, flux)
+        fft.analyzeMultibandFlux(tone(6500f), sr, lin, flux)
+        assertTrue("6500 Hz onset flux should peak in HIGH (4000+ Hz): ${flux.toList()}", flux[2] > flux[0] && flux[2] > flux[1])
     }
 }

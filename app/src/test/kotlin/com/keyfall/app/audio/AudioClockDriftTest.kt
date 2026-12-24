@@ -66,16 +66,65 @@ class AudioClockDriftTest {
     }
 
     @Test
-    fun largeNegativeDrift_snapsDirectlyToActualPosition() {
-        val actualPosSec = 4.25f
+    fun largeNegativeDrift_neverRollsTimeBackward() {
+        val currentSmooth = 10.0f
+        val dt = 0.016f
+        val actualPosSec = 4.25f // 5.75s backward jump (e.g. VBR MP3 frame estimation glitch)
         val next = computeNextSmoothAudioTimeSec(
-            currentSmoothSec = 10.0f,
-            dt = 0.016f,
-            appliedSpeed = 1.2f,
+            currentSmoothSec = currentSmooth,
+            dt = dt,
+            appliedSpeed = 1.0f,
             actualPosSec = actualPosSec,
         )
 
-        assertEquals(actualPosSec, next, 1e-5f)
+        assertTrue("Time must never roll backward below $currentSmooth, got $next", next >= currentSmooth)
+        assertEquals(currentSmooth + dt, next, 1e-5f)
+    }
+
+    @Test
+    fun moderateNegativeDriftAtHighRefreshRate_clampsAtCurrentSmoothAndNeverRollsBack() {
+        val currentSmooth = 10.0f
+        val dt = 0.008f // 120 Hz frame
+        val actualPosSec = 9.40f // -0.608s negative drift -> -0.015s correction > dt
+        val next = computeNextSmoothAudioTimeSec(
+            currentSmoothSec = currentSmooth,
+            dt = dt,
+            appliedSpeed = 1.0f,
+            actualPosSec = actualPosSec,
+        )
+
+        assertTrue("Even when negative PLL correction exceeds dt at 120Hz, time must never decrease", next >= currentSmooth)
+        assertEquals(currentSmooth, next, 1e-6f)
+    }
+
+    @Test
+    fun vbrMp3ChaoticPositionJumps_maintainStrictMonotonicityWithZeroRollbacks() {
+        var smoothSec = 0f
+        val dt = 1f / 60f
+        var actualSec = 0f
+
+        for (frame in 0 until 6000) { // 100 seconds of simulated VBR MP3 playback
+            actualSec += dt
+            val reportedPos = when {
+                frame % 120 == 45 -> actualSec - 2.4f   // large VBR MP3 backward seek spike
+                frame % 40 == 12 -> actualSec - 0.18f   // moderate backward VBR jitter
+                frame % 55 == 20 -> actualSec + 0.09f   // moderate forward VBR jitter
+                frame in 1500..1530 -> 24.0f            // temporary MediaPlayer stall
+                else -> actualSec
+            }
+
+            val next = computeNextSmoothAudioTimeSec(
+                currentSmoothSec = smoothSec,
+                dt = dt,
+                appliedSpeed = 1.0f,
+                actualPosSec = reportedPos,
+            )
+            assertTrue(
+                "Frame $frame rolled backward: $next < $smoothSec (reportedPos=$reportedPos)",
+                next >= smoothSec,
+            )
+            smoothSec = next
+        }
     }
 
     @Test

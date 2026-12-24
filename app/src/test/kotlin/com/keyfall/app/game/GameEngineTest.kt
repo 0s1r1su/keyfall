@@ -200,7 +200,15 @@ class GameEngineTest {
         }
 
         assertEquals(1f, engine.melodyProgress, 0.001f)
-        assertEquals(true, engine.isEndlessMode)
+        assertEquals(GamePhase.GAME_OVER, engine.phase)
+        assertNull(engine.gameOverReason)
+        assertTrue(engine.canContinueEndless)
+        assertFalse(engine.isEndlessMode)
+
+        engine.continueInEndlessMode()
+        assertEquals(GamePhase.PLAYING, engine.phase)
+        assertFalse(engine.canContinueEndless)
+        assertTrue(engine.isEndlessMode)
         assertTrue(engine.currentSpeed > miniTrack.baseSpeed)
     }
 
@@ -485,11 +493,17 @@ class GameEngineTest {
         tapStartTile(engine, pointerId = 1L)
 
         val visitedTrackIds = linkedSetOf(engine.track.id)
+        val transitionTrackSequence = mutableListOf(engine.track.id)
+        var lastTrack = engine.track.id
         var nextPtr = 2L
-        for (tick in 0 until 1000) {
-            if (engine.phase == GamePhase.GAME_OVER) break
+        for (tick in 0 until 1500) {
+            if (engine.isMarathonMode && engine.marathonLap >= 1 && clock.activateStandbyCount >= 3) break
             engine.update(0.016f)
             visitedTrackIds.add(engine.track.id)
+            if (engine.track.id != lastTrack) {
+                lastTrack = engine.track.id
+                transitionTrackSequence.add(lastTrack)
+            }
 
             val activeReady = engine.tiles.filter {
                 !it.isStartTile && it.state == TileState.ACTIVE && it.bottomY >= 0.72f
@@ -501,14 +515,13 @@ class GameEngineTest {
             }
         }
 
-        assertEquals(listOf("t1", "t2", "t3"), visitedTrackIds.toList())
-        assertEquals(listOf("t1", "t2", "t3"), completedOrder)
+        assertEquals(listOf("t1", "t2", "t3"), transitionTrackSequence.take(3))
+        assertEquals(listOf("t1", "t2", "t3"), completedOrder.distinct())
         assertTrue(engine.isPlaylistCompleted)
-        assertEquals(GamePhase.GAME_OVER, engine.phase)
-        assertNull(engine.gameOverReason)
-        assertEquals(0f, engine.screenShake, 0.0001f)
-        assertTrue(gameFinishedCalled)
-        assertTrue("Expected standby audio swaps across playlist tracks", clock.activateStandbyCount >= 2)
+        assertTrue("Playlist must transition automatically into endless shuffled marathon", engine.isMarathonMode)
+        assertTrue("Marathon must continue playing non-stop carrying score & combo", engine.phase == GamePhase.PLAYING && engine.score > 0 && engine.combo > 0)
+        assertTrue("Marathon start must not immediately repeat last track t3", transitionTrackSequence.size >= 4 && transitionTrackSequence[3] != "t3")
+        assertTrue("Expected standby audio swaps across playlist tracks", clock.activateStandbyCount >= 3)
     }
 
     @Test
@@ -538,7 +551,11 @@ class GameEngineTest {
             track = audioTrack,
             synth = PianoSynth().apply { isMuted = true },
             audioPlayer = clock,
-            launchConfig = GameLaunchConfig(tracks = listOf(audioTrack), startSpeedMultiplier = 1.3f),
+            launchConfig = GameLaunchConfig(
+                tracks = listOf(audioTrack),
+                startSpeedMultiplier = 1.3f,
+                startInEndless = true,
+            ),
             onTrackCompleted = { audioCompleted.add(it) },
         )
 
@@ -566,12 +583,14 @@ class GameEngineTest {
             }
         }
 
-        assertEquals(1.3f, clock.startedSpeed, 0.001f)
+        assertEquals(1.0f, clock.startedSpeed, 0.001f)
+        assertTrue("Audio playback rate must stay strictly locked at 1.0x", clock.speedHistory.all { it == 1.0f })
         assertTrue("Expected samples at 25/50/75% progress", speedAt25 > 0f && speedAt50 > 0f && speedAt75 > 0f)
         assertTrue("Audio speed must strictly increase during lap 1: $speedAt25 < $speedAt50 < $speedAt75",
             speedAt25 > 0.74f * 1.3f && speedAt50 > speedAt25 && speedAt75 > speedAt50)
         assertEquals(listOf("speed_audio"), audioCompleted)
         assertEquals(GamePhase.PLAYING, audioEngine.phase)
+        assertEquals(2, audioEngine.lap)
 
         // 2. Built-in synth intra-track monotonic ramp + immediate lap-1 completion callback
         val synthTrack = Track(
@@ -588,7 +607,11 @@ class GameEngineTest {
         val synthEngine = GameEngine(
             track = synthTrack,
             synth = PianoSynth().apply { isMuted = true },
-            launchConfig = GameLaunchConfig(tracks = listOf(synthTrack), startSpeedMultiplier = 1.3f),
+            launchConfig = GameLaunchConfig(
+                tracks = listOf(synthTrack),
+                startSpeedMultiplier = 1.3f,
+                startInEndless = true,
+            ),
             onTrackCompleted = { synthCompleted.add(it) },
         )
 
@@ -650,6 +673,7 @@ class GameEngineTest {
             synth = PianoSynth().apply { isMuted = true },
             audioOffsetMs = -150,
             audioPlayer = clock,
+            launchConfig = GameLaunchConfig(tracks = listOf(loopTrack), startInEndless = true),
         )
         assertEquals(1, clock.prepareCount)
         tapStartTile(engine, pointerId = 1L)
@@ -734,6 +758,7 @@ class GameEngineTest {
             synth = PianoSynth().apply { isMuted = true },
             audioOffsetMs = 135,
             audioPlayer = clock,
+            launchConfig = GameLaunchConfig(tracks = listOf(btTrack), startInEndless = true),
         )
         tapStartTile(engine, pointerId = 1L)
 
@@ -880,6 +905,7 @@ class GameEngineTest {
             track = track,
             synth = PianoSynth().apply { isMuted = true },
             audioPlayer = clock,
+            launchConfig = GameLaunchConfig(tracks = listOf(track), startInEndless = true),
         )
 
         assertNull(engine.audioError)
@@ -918,6 +944,7 @@ class GameEngineTest {
             track = track,
             synth = PianoSynth().apply { isMuted = true },
             audioPlayer = clock,
+            launchConfig = GameLaunchConfig(tracks = listOf(track), startInEndless = true),
         )
 
         tapStartTile(engine, pointerId = 1L)
@@ -967,6 +994,7 @@ class GameEngineTest {
             track = track,
             synth = PianoSynth().apply { isMuted = true },
             audioPlayer = clock,
+            launchConfig = GameLaunchConfig(tracks = listOf(track), startInEndless = true),
         )
 
         tapStartTile(engine, pointerId = 1L)
@@ -1052,5 +1080,168 @@ class GameEngineTest {
             effects.update(dt = 0.03f, isFever = false, isPlaying = true)
         }
         assertEquals(0, effects.particlePool.count { it.active })
+    }
+
+    @Test
+    fun softHitboxGraceMarginCatchesSlightlyBelowTileEdgeWithoutWrongTap() {
+        val synth = PianoSynth().apply { isMuted = true }
+        val track = Track(
+            id = "grace_test",
+            title = "Grace",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.40f,
+            speedStepPerLap = 0.10f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/grace.mp3",
+            durationSec = 3.0f,
+            timedNotes = listOf(
+                TimedBeatNote(timeSec = 0.50f, lane = 2),
+            ),
+        )
+        val clock = FakeAudioClockController(mapOf("/tmp/grace.mp3" to 3.0f))
+        val engine = GameEngine(
+            track = track,
+            synth = synth,
+            audioPlayer = clock,
+        )
+        tapStartTile(engine, pointerId = 1L)
+
+        var hitNote = false
+        for (tick in 0 until 200) {
+            engine.update(0.016f)
+            val noteTile = engine.tiles.firstOrNull { !it.isStartTile && it.state == TileState.ACTIVE }
+            if (noteTile != null && noteTile.bottomY >= 0.68f) {
+                // Tap 0.095f BELOW the tile's bottom edge (outside old 0.075f padding, inside soft grace)
+                val belowEdgeY = (noteTile.bottomY + 0.095f).coerceAtMost(0.98f)
+                engine.onPointerDown(2L, (noteTile.lane + 0.5f) / GameEngine.LANE_COUNT, belowEdgeY)
+                assertEquals(TileState.HIT, noteTile.state)
+                assertEquals(GamePhase.PLAYING, engine.phase)
+                hitNote = true
+                break
+            }
+        }
+        assertTrue("Expected tap slightly below bottom edge to hit cleanly", hitNote)
+    }
+
+    @Test
+    fun atomicResetClearsGameOverReasonScoreAndRestoresStartTileImmediately() {
+        val engine = createEngine()
+        tapStartTile(engine, pointerId = 1L)
+        assertEquals(GamePhase.PLAYING, engine.phase)
+        assertTrue(engine.score > 0)
+
+        val startTile = engine.tiles.first { it.isStartTile }
+        val wrongLane = (startTile.lane + 1) % GameEngine.LANE_COUNT
+        engine.onPointerDown(2L, (wrongLane + 0.5f) / GameEngine.LANE_COUNT, 0.85f)
+
+        assertEquals(GamePhase.GAME_OVER, engine.phase)
+        assertEquals(GameOverReason.WRONG_TAP, engine.gameOverReason)
+        assertTrue(engine.score > 0)
+        assertTrue(engine.maxCombo > 0)
+
+        // Pressing "Сыграть ещё раз" invokes engine.reset() atomically
+        engine.reset()
+
+        assertEquals(GamePhase.READY, engine.phase)
+        assertNull(engine.gameOverReason)
+        assertEquals(0, engine.score)
+        assertEquals(0, engine.combo)
+        assertEquals(0, engine.maxCombo)
+        assertEquals(0, engine.totalHits)
+        assertEquals(TrackRank.NONE, engine.achievedRank)
+        assertFalse(engine.isNewRecord)
+        assertNull(engine.speedBannerText)
+        assertEquals(1, engine.tiles.count { it.isStartTile && it.state == TileState.ACTIVE })
+    }
+
+    @Test
+    fun longTenPlusMinuteSessionMaintainsExactNoteCountZeroDesyncAndFixedOneXAudio() {
+        // 12 minutes (720s), 1200 notes spaced every 0.58s starting at 1.0s (last note at 696.42s)
+        val totalNotes = 1200
+        val notes = List(totalNotes) { idx ->
+            TimedBeatNote(
+                timeSec = 1.0f + idx * 0.58f,
+                durationSec = 0f,
+                lane = idx % GameEngine.LANE_COUNT,
+            )
+        }
+        val durationSec = 720.0f
+        val longTrack = Track(
+            id = "long_12min",
+            title = "12 Min Session",
+            composer = "Test",
+            difficulty = Difficulty.MEDIUM,
+            baseSpeed = 0.74f,
+            maxSpeed = 1.80f,
+            speedStepPerLap = 0.08f,
+            notes = emptyList(),
+            audioFilePath = "/tmp/long_12min.mp3",
+            durationSec = durationSec,
+            timedNotes = notes,
+        )
+
+        val clock = FakeAudioClockController(mapOf("/tmp/long_12min.mp3" to durationSec))
+        val engine = GameEngine(
+            track = longTrack,
+            synth = PianoSynth().apply { isMuted = true },
+            audioPlayer = clock,
+        )
+        tapStartTile(engine, pointerId = 1L)
+
+        var hitCount = 0
+        var maxTimingDesyncAtHitZoneSec = 0f
+        val dt = 0.02f // 50 FPS fixed simulation step -> ~36,200 frames for >12 minutes
+        var nextPtr = 2L
+        var speedChangesDone = 0
+
+        for (step in 0 until 38_000) {
+            if (engine.phase == GamePhase.GAME_OVER || engine.lap >= 2 || engine.loopTransitionRemainingSec > 0f) break
+            engine.update(dt)
+
+            // Dynamically alter Highway Speed several times mid-song without touching audio 1.0x
+            when (step) {
+                5_000 -> { engine.setHighwaySpeedMultiplier(1.6f); speedChangesDone++ }
+                12_000 -> { engine.setHighwaySpeedMultiplier(1.1f); speedChangesDone++ }
+                20_000 -> { engine.setHighwaySpeedMultiplier(2.0f); speedChangesDone++ }
+                28_000 -> { engine.setHighwaySpeedMultiplier(1.4f); speedChangesDone++ }
+            }
+
+            // Hit any active beat tile as it crosses HIT_ZONE_Y
+            for (i in engine.tiles.indices) {
+                val tile = engine.tiles[i]
+                if (!tile.isStartTile && tile.state == TileState.ACTIVE && tile.bottomY >= GameEngine.HIT_ZONE_Y) {
+                    val timingErr = kotlin.math.abs(engine.currentSongTimeSec - tile.beatTimeSec)
+                    if (timingErr > maxTimingDesyncAtHitZoneSec) {
+                        maxTimingDesyncAtHitZoneSec = timingErr
+                    }
+                    engine.onPointerDown(
+                        nextPtr,
+                        (tile.lane + 0.5f) / GameEngine.LANE_COUNT,
+                        GameEngine.HIT_ZONE_Y,
+                    )
+                    engine.onPointerUp(nextPtr++)
+                    hitCount++
+                }
+            }
+        }
+
+        assertEquals(4, speedChangesDone)
+        assertEquals("Every note in the 12-minute track must spawn & hit cleanly", totalNotes, hitCount)
+        assertTrue(
+            "Audio playback must remain locked at 1.0x despite HighwaySpeed changes: ${clock.speedHistory}",
+            clock.speedHistory.all { it == 1.0f },
+        )
+        assertTrue(
+            "Timing desync at HIT_ZONE_Y must not accumulate (< 1 frame = 0.025s), got $maxTimingDesyncAtHitZoneSec",
+            maxTimingDesyncAtHitZoneSec <= 0.025f,
+        )
+        assertEquals(GamePhase.GAME_OVER, engine.phase)
+        assertNull(engine.gameOverReason)
+        assertTrue(engine.canContinueEndless)
+        engine.continueInEndlessMode()
+        assertEquals(GamePhase.PLAYING, engine.phase)
+        assertTrue(engine.isEndlessMode)
     }
 }

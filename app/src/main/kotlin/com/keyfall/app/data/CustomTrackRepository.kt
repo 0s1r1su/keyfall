@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.keyfall.app.audio.AudioBeatAnalyzer
+import com.keyfall.app.audio.AudioSpectrumTimeline
 import com.keyfall.app.audio.TimedBeatNote
 import com.keyfall.app.game.ChartGenerator
 import com.keyfall.app.game.Difficulty
@@ -28,7 +29,7 @@ class CustomTrackRepository(private val context: Context) {
 
     private companion object {
         const val TAG = "CustomTrackRepository"
-        const val BEATMAP_VERSION = 3
+        const val BEATMAP_VERSION = 4
     }
 
     private val tracksDir: File = File(context.filesDir, "custom_tracks").apply { mkdirs() }
@@ -73,11 +74,18 @@ class CustomTrackRepository(private val context: Context) {
                         holdPath = emptyList(),
                     )
                 }
-                ChartGenerator.rebalanceAndEnrichTimedNotes(
+                val rebalanced = ChartGenerator.rebalanceAndEnrichTimedNotes(
                     notes = cleanedForMigration,
                     difficulty = diff,
                     baseSpeed = baseSpeed,
                 )
+                val specFile = AudioSpectrumTimeline.sidecarFileFor(entry.audioFilePath)
+                val spec = AudioSpectrumTimeline.readFromFile(specFile)
+                if (spec != null && rebalanced.none { it.isGold }) {
+                    ChartGenerator.enrichGoldNotesFromSpectrum(rebalanced, spec)
+                } else {
+                    rebalanced
+                }
             } else {
                 parsedNotes
             }
@@ -88,10 +96,42 @@ class CustomTrackRepository(private val context: Context) {
                 continue
             }
 
-            if (entry.beatmapVersion < BEATMAP_VERSION) {
+            var artPath = entry.albumArtPath?.takeIf { File(it).exists() }
+            var albumPalette = if (
+                artPath != null &&
+                entry.albumPrimaryArgb != null &&
+                entry.albumSecondaryArgb != null &&
+                entry.albumBgTintArgb != null
+            ) {
+                AlbumPalette(
+                    primaryArgb = entry.albumPrimaryArgb,
+                    secondaryArgb = entry.albumSecondaryArgb,
+                    backgroundTintArgb = entry.albumBgTintArgb,
+                )
+            } else {
+                artPath?.let { AlbumArtExtractor.loadCachedPalette(entry.audioFilePath) }
+            }
+
+            var artJustChecked = false
+            if (!entry.albumArtChecked && artPath == null) {
+                val extracted = AlbumArtExtractor.extractAndCache(audioFile)
+                if (extracted != null) {
+                    artPath = extracted.artPath
+                    albumPalette = extracted.palette
+                }
+                artJustChecked = true
+                needsIndexUpdate = true
+            }
+
+            if (entry.beatmapVersion < BEATMAP_VERSION || artJustChecked) {
                 migratedById[entry.id] = entry.copy(
                     beatmapVersion = BEATMAP_VERSION,
                     timedNotes = finalNotes.map { it.toStoredBeatNote() },
+                    albumArtPath = artPath,
+                    albumPrimaryArgb = albumPalette?.primaryArgb,
+                    albumSecondaryArgb = albumPalette?.secondaryArgb,
+                    albumBgTintArgb = albumPalette?.backgroundTintArgb,
+                    albumArtChecked = true,
                 )
             }
 
@@ -108,6 +148,8 @@ class CustomTrackRepository(private val context: Context) {
                     audioFilePath = entry.audioFilePath,
                     durationSec = entry.durationSec,
                     timedNotes = finalNotes,
+                    albumArtPath = artPath,
+                    albumPalette = albumPalette,
                 )
             )
         }
@@ -118,7 +160,7 @@ class CustomTrackRepository(private val context: Context) {
                     list.removeAll { it.id in removedIds || !File(it.audioFilePath).exists() }
                     for (i in list.indices) {
                         val migrated = migratedById[list[i].id]
-                        if (migrated != null && list[i].beatmapVersion < BEATMAP_VERSION) {
+                        if (migrated != null && (list[i].beatmapVersion < BEATMAP_VERSION || !list[i].albumArtChecked)) {
                             list[i] = migrated
                         }
                     }
@@ -187,6 +229,24 @@ class CustomTrackRepository(private val context: Context) {
 
             require(beatmap.notes.isNotEmpty()) { "В файле не удалось распознать ритм" }
 
+            beatmap.spectrum?.let { spectrum ->
+                try {
+                    spectrum.writeToFile(AudioSpectrumTimeline.sidecarFileFor(destAbsPath))
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Failed to write spectrum sidecar for $destAbsPath", e)
+                }
+            }
+
+            val enrichedNotes = beatmap.spectrum?.let { spec ->
+                if (beatmap.notes.none { it.isGold }) {
+                    ChartGenerator.enrichGoldNotesFromSpectrum(beatmap.notes, spec)
+                } else {
+                    beatmap.notes
+                }
+            } ?: beatmap.notes
+
+            val extractedArt = AlbumArtExtractor.extractAndCache(destFile)
+
             val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(difficulty)
             val newTrack = Track(
                 id = id,
@@ -199,7 +259,9 @@ class CustomTrackRepository(private val context: Context) {
                 notes = emptyList(),
                 audioFilePath = destAbsPath,
                 durationSec = beatmap.durationSec,
-                timedNotes = beatmap.notes,
+                timedNotes = enrichedNotes,
+                albumArtPath = extractedArt?.artPath,
+                albumPalette = extractedArt?.palette,
             )
 
             val storedTrack = StoredTrack(
@@ -211,6 +273,11 @@ class CustomTrackRepository(private val context: Context) {
                 durationSec = newTrack.durationSec,
                 beatmapVersion = BEATMAP_VERSION,
                 timedNotes = newTrack.timedNotes.map { it.toStoredBeatNote() },
+                albumArtPath = extractedArt?.artPath,
+                albumPrimaryArgb = extractedArt?.palette?.primaryArgb,
+                albumSecondaryArgb = extractedArt?.palette?.secondaryArgb,
+                albumBgTintArgb = extractedArt?.palette?.backgroundTintArgb,
+                albumArtChecked = true,
             )
 
             store.mutate { current ->
@@ -242,14 +309,40 @@ class CustomTrackRepository(private val context: Context) {
         if (audioFile.exists() && !audioFile.delete()) {
             AppLog.w(TAG, "Failed to delete audio file for track $trackId: $audioPath")
         }
+        val specFile = AudioSpectrumTimeline.sidecarFileFor(audioPath)
+        if (specFile.exists() && !specFile.delete()) {
+            AppLog.w(TAG, "Failed to delete spectrum sidecar for track $trackId: ${specFile.absolutePath}")
+        }
+        val artFile = AlbumArtExtractor.artCacheFileFor(audioPath)
+        if (artFile.exists() && !artFile.delete()) {
+            AppLog.w(TAG, "Failed to delete album art cache for track $trackId: ${artFile.absolutePath}")
+        }
+        val palFile = AlbumArtExtractor.paletteCacheFileFor(audioPath)
+        if (palFile.exists() && !palFile.delete()) {
+            AppLog.w(TAG, "Failed to delete album palette cache for track $trackId: ${palFile.absolutePath}")
+        }
     }
 
     private fun cleanupOrphanAudioFiles() {
         val preSnapshotInFlight = inFlightImportPaths.toSet()
         val freshValidPaths = when (val fresh = store.load()) {
-            is CustomTrackStore.LoadResult.Ok ->
-                fresh.entries.map { File(it.audioFilePath).absolutePath }.toSet()
+            is CustomTrackStore.LoadResult.Ok -> buildSet<String> {
+                for (entry in fresh.entries) {
+                    val abs = File(entry.audioFilePath).absolutePath
+                    add(abs)
+                    add(AudioSpectrumTimeline.sidecarFileFor(abs).absolutePath)
+                    add(AlbumArtExtractor.artCacheFileFor(abs).absolutePath)
+                    add(AlbumArtExtractor.paletteCacheFileFor(abs).absolutePath)
+                }
+            }
             is CustomTrackStore.LoadResult.Corrupted -> return
+        }
+        val inFlightSpecPaths = buildSet<String> {
+            for (p in preSnapshotInFlight) {
+                add(AudioSpectrumTimeline.sidecarFileFor(p).absolutePath)
+                add(AlbumArtExtractor.artCacheFileFor(p).absolutePath)
+                add(AlbumArtExtractor.paletteCacheFileFor(p).absolutePath)
+            }
         }
         val files = tracksDir.listFiles() ?: return
         for (file in files) {
@@ -259,6 +352,7 @@ class CustomTrackRepository(private val context: Context) {
             val absPath = file.absolutePath
             if (absPath in freshValidPaths ||
                 absPath in preSnapshotInFlight ||
+                absPath in inFlightSpecPaths ||
                 absPath in inFlightImportPaths
             ) {
                 continue
@@ -312,6 +406,7 @@ class CustomTrackRepository(private val context: Context) {
             isChord = isChord,
             chordLane = validChordLane,
             isAccompaniment = isAccompaniment,
+            isGold = isGold,
         )
     }
 
@@ -331,6 +426,7 @@ class CustomTrackRepository(private val context: Context) {
             isChord = isChord,
             chordLane = if (isChord && chordLane in 0..3) chordLane else -1,
             isAccompaniment = isAccompaniment,
+            isGold = isGold,
         )
     }
 }

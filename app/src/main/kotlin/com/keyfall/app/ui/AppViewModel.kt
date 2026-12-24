@@ -6,8 +6,12 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.keyfall.app.BuildConfig
+import com.keyfall.app.audio.AudioBeatAnalyzer
+import com.keyfall.app.audio.AudioSpectrumTimeline
 import com.keyfall.app.audio.MelodyPreviewPlayer
 import com.keyfall.app.audio.PianoSynth
+import com.keyfall.app.game.ChartGenerator
 import com.keyfall.app.data.AppUpdateInfo
 import com.keyfall.app.data.CompletionAndSpeedPolicy
 import com.keyfall.app.data.CustomPlaylist
@@ -20,8 +24,11 @@ import com.keyfall.app.data.UpdateChecker
 import com.keyfall.app.game.Difficulty
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GameLaunchConfig
+import com.keyfall.app.game.PlaylistPlayOrder
 import com.keyfall.app.game.Track
 import com.keyfall.app.game.TrackLibrary
+import com.keyfall.app.ui.theme.GameTheme
+import com.keyfall.app.ui.theme.currentDefaultGameTheme
 import com.keyfall.app.util.AppLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +56,8 @@ data class AppUiState(
     val soundEnabled: Boolean = true,
     val hapticsEnabled: Boolean = true,
     val darkTheme: Boolean = false,
+    val gameTheme: GameTheme = currentDefaultGameTheme(),
+    val playlistPlayOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
     val audioOffsetMs: Int = 0,
     val previewingTrackId: String? = null,
     val activeLaunchConfig: GameLaunchConfig? = null,
@@ -94,6 +103,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val soundEnabled = scoreRepo.isSoundEnabled()
                 val hapticsEnabled = scoreRepo.isHapticsEnabled()
                 val darkTheme = scoreRepo.isDarkTheme()
+                val gameTheme = scoreRepo.getGameTheme()
+                val playlistPlayOrder = scoreRepo.getPlaylistPlayOrder()
                 val audioOffsetMs = scoreRepo.getAudioOffsetMs()
                 synth.isMuted = !soundEnabled
 
@@ -102,6 +113,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         soundEnabled = soundEnabled,
                         hapticsEnabled = hapticsEnabled,
                         darkTheme = darkTheme,
+                        gameTheme = gameTheme,
+                        playlistPlayOrder = playlistPlayOrder,
                         audioOffsetMs = audioOffsetMs,
                     )
                 }
@@ -290,10 +303,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun launchTrack(track: Track, startSpeed: Float) {
+    fun launchTrack(
+        track: Track,
+        startSpeed: Float,
+        startInEndless: Boolean = false,
+        chillMode: Boolean = false,
+    ) {
         previewPlayer.stop()
         val clamped = CompletionAndSpeedPolicy.clampStartSpeed(startSpeed)
         val completed = track.id in _uiState.value.completedTrackIds
+        val effectiveEndlessStart = startInEndless && (completed || track.isEndless)
         if (completed) {
             _uiState.update { state ->
                 state.copy(preferredSpeeds = state.preferredSpeeds + (track.id to clamped))
@@ -306,14 +325,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             state.copy(
                 activeLaunchConfig = GameLaunchConfig(
                     tracks = listOf(track),
-                    startSpeedMultiplier = clamped,
+                    startSpeedMultiplier = if (completed || track.isEndless) clamped else 1.0f,
                     launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                    startInEndless = effectiveEndlessStart,
+                    chillMode = chillMode,
                 )
             )
         }
     }
 
-    fun launchPlaylist(playlist: CustomPlaylist, startSpeed: Float) {
+    fun launchPlaylist(
+        playlist: CustomPlaylist,
+        startSpeed: Float,
+        chillMode: Boolean = false,
+        playOrder: PlaylistPlayOrder = _uiState.value.playlistPlayOrder,
+    ) {
         val currentState = _uiState.value
         val customTracks = currentState.tracks.filter { it.isCustomAudio }
         val resolved = playlistRepo.resolveTracks(playlist, customTracks)
@@ -336,14 +362,57 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update { state ->
             state.copy(
+                playlistPlayOrder = playOrder,
                 activeLaunchConfig = GameLaunchConfig(
                     tracks = resolved,
                     playlistId = playlist.id,
                     playlistName = playlist.name,
-                    startSpeedMultiplier = clamped,
+                    startSpeedMultiplier = if (unlocked) clamped else 1.0f,
                     launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                    chillMode = chillMode,
+                    playOrder = playOrder,
+                    shuffleSeed = if (playOrder == PlaylistPlayOrder.SHUFFLE) System.currentTimeMillis() else 0L,
                 )
             )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setPlaylistPlayOrder(playOrder)
+        }
+    }
+
+    fun launchDebugTrack(audioPath: String?, startSpeed: Float = 1.2f) {
+        if (!BuildConfig.DEBUG) return
+        viewModelScope.launch {
+            val target = if (!audioPath.isNullOrBlank()) {
+                val file = java.io.File(audioPath)
+                if (file.exists()) {
+                    withContext(Dispatchers.Default) {
+                        val beatmap = AudioBeatAnalyzer.analyze(file, Difficulty.MEDIUM)
+                        beatmap.spectrum?.writeToFile(AudioSpectrumTimeline.sidecarFileFor(file.absolutePath))
+                        val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(Difficulty.MEDIUM)
+                        Track(
+                            id = "debug_${file.nameWithoutExtension}",
+                            title = file.nameWithoutExtension,
+                            composer = "Debug Test",
+                            difficulty = Difficulty.MEDIUM,
+                            baseSpeed = baseSpeed,
+                            maxSpeed = baseSpeed * 1.6f,
+                            speedStepPerLap = 0.08f,
+                            notes = emptyList(),
+                            audioFilePath = file.absolutePath,
+                            durationSec = beatmap.durationSec,
+                            timedNotes = beatmap.notes,
+                        )
+                    }
+                } else {
+                    null
+                }
+            } else {
+                _uiState.value.tracks.firstOrNull { it.isCustomAudio } ?: _uiState.value.tracks.first()
+            }
+            if (target != null) {
+                launchTrack(target, startSpeed)
+            }
         }
     }
 
@@ -363,7 +432,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         engine: GameEngine,
         launchConfig: GameLaunchConfig? = _uiState.value.activeLaunchConfig,
     ): Boolean {
-        val finishedMelody = (!engine.track.isEndless && engine.isEndlessMode) || engine.isPlaylistCompleted
+        val finishedMelody = (!engine.track.isEndless && (engine.isEndlessMode || engine.canContinueEndless)) ||
+            engine.isPlaylistCompleted ||
+            engine.isMarathonMode
         val effectiveConfig = launchConfig ?: GameLaunchConfig(tracks = listOf(engine.track))
         val playlistId = effectiveConfig.playlistId
         val trackId = effectiveConfig.primaryTrack.id
@@ -461,6 +532,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(darkTheme = next) }
         viewModelScope.launch(Dispatchers.IO) {
             scoreRepo.setDarkTheme(next)
+        }
+    }
+
+    fun setGameTheme(theme: GameTheme) {
+        _uiState.update { it.copy(gameTheme = theme) }
+        if (theme == GameTheme.WINTER_HOLIDAY && _uiState.value.activeLaunchConfig == null) {
+            synth.playHolidayBells()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setGameTheme(theme)
+        }
+    }
+
+    fun cycleQuickGameTheme() {
+        val next = if (_uiState.value.gameTheme == GameTheme.WINTER_HOLIDAY) {
+            GameTheme.NEON
+        } else {
+            GameTheme.WINTER_HOLIDAY
+        }
+        setGameTheme(next)
+    }
+
+    fun setPlaylistPlayOrder(order: PlaylistPlayOrder) {
+        _uiState.update { it.copy(playlistPlayOrder = order) }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setPlaylistPlayOrder(order)
+        }
+    }
+
+    fun playLobbyHolidayBells() {
+        if (_uiState.value.soundEnabled) {
+            synth.playHolidayBells()
         }
     }
 

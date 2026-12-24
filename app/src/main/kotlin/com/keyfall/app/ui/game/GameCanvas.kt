@@ -1,13 +1,16 @@
 package com.keyfall.app.ui.game
 
+import android.graphics.BitmapFactory
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -16,21 +19,32 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.Tile
 import com.keyfall.app.game.TileState
+import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.KeyfallTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.sin
 
 @Composable
@@ -39,7 +53,27 @@ fun GameCanvas(
     modifier: Modifier = Modifier,
 ) {
     val colors = KeyfallTheme.colors
+    val gameTheme = KeyfallTheme.gameTheme
+    val isHoliday = gameTheme == GameTheme.WINTER_HOLIDAY
+    val isAlbumTheme = gameTheme == GameTheme.ALBUM_ADAPTIVE
     val density = LocalDensity.current
+
+    val albumArtPath = engine.track.albumArtPath
+    val albumArtBitmap by produceState<ImageBitmap?>(initialValue = null, albumArtPath, isAlbumTheme) {
+        value = if (isAlbumTheme && !albumArtPath.isNullOrBlank()) {
+            withContext(Dispatchers.IO) {
+                try {
+                    val opts = BitmapFactory.Options().apply { inSampleSize = 3 }
+                    val bmp = BitmapFactory.decodeFile(albumArtPath, opts) ?: return@withContext null
+                    bmp.asImageBitmap()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+    }
 
     val startTextPaint = remember(density, colors.tileText) {
         Paint().apply {
@@ -49,6 +83,16 @@ fun GameCanvas(
             textSize = with(density) { 15.sp.toPx() }
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             letterSpacing = 0.14f
+        }
+    }
+    val goldBadgePaint = remember(density, colors.isDark) {
+        Paint().apply {
+            isAntiAlias = true
+            color = if (colors.isDark) 0xFF1A1200.toInt() else 0xFFFFFFFF.toInt()
+            textAlign = Paint.Align.CENTER
+            textSize = with(density) { 12.sp.toPx() }
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            letterSpacing = 0.08f
         }
     }
     val floatTextPaint = remember(density) {
@@ -68,6 +112,10 @@ fun GameCanvas(
     var cachedFeverColor by remember { mutableStateOf(Color.Unspecified) }
     var cachedFeverBrush by remember { mutableStateOf<Brush?>(null) }
 
+    var cachedReactiveHeight by remember { mutableFloatStateOf(-1f) }
+    var cachedReactiveColor by remember { mutableStateOf(Color.Unspecified) }
+    var cachedReactiveBrush by remember { mutableStateOf<Brush?>(null) }
+
     val tileHighlightEndPx = with(density) { 26.dp.toPx() }
     val tileHighlightBrush = remember(tileHighlightEndPx, colors.tileHighlight) {
         Brush.verticalGradient(
@@ -77,7 +125,37 @@ fun GameCanvas(
         )
     }
 
-    Canvas(
+    val reactiveViolet = remember(colors.isDark, colors.accent, isAlbumTheme) {
+        when {
+            isAlbumTheme -> colors.gold
+            colors.isDark -> Color(0xFF9C6BFF)
+            else -> Color(0xFF6B4EFF)
+        }
+    }
+    val reactiveCyan = remember(colors.isDark, colors.accent, isAlbumTheme) {
+        when {
+            isAlbumTheme -> colors.accent
+            colors.isDark -> Color(0xFF38D9F5)
+            else -> Color(0xFF0099CC)
+        }
+    }
+    val holidayGarlandPalette = remember {
+        arrayOf(
+            Color(0xFFEF4444), // Red
+            Color(0xFF22C55E), // Pine Green
+            Color(0xFFFBBF24), // Gold
+            Color(0xFF38BDF8), // Ice Blue
+        )
+    }
+    val holidayFrostRim = remember(colors.isDark) {
+        if (colors.isDark) Color(0xFFFFFFFF).copy(alpha = 0.55f) else Color(0xFFBAE6FD).copy(alpha = 0.85f)
+    }
+    val giftRibbonRed = remember { Color(0xFFE11D48) }
+    val giftRibbonGold = remember { Color(0xFFFBBF24) }
+    val goldBorder = remember { Color(0xFFFFF3C4) }
+
+    // Outer Box captures raw screen touch coordinates so dynamic highway tilt never shifts thumb hitboxes
+    Box(
         modifier = modifier
             .fillMaxSize()
             .pointerInput(engine) {
@@ -109,6 +187,19 @@ fun GameCanvas(
                 }
             }
     ) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val _tick = engine.frameTick
+                transformOrigin = TransformOrigin(0.5f, GameEngine.HIT_ZONE_Y)
+                cameraDistance = 16f * this.density
+                rotationZ = engine.effects.highwayTiltDeg
+                rotationX = engine.effects.highwayPitchDeg
+                translationX = engine.cameraShakeOffsetXDp * this.density
+                translationY = engine.cameraShakeOffsetYDp * this.density
+            }
+    ) {
         val tick = engine.frameTick
         val w = size.width
         val h = size.height
@@ -119,6 +210,75 @@ fun GameCanvas(
             0f
         }
 
+        val eff = engine.effects
+        val bass = eff.fftBass
+        val mid = eff.fftMid
+        val high = eff.fftHigh
+        val drop = eff.dropIntensity
+        val bgPulse = eff.reactiveBgPulse
+        val colorMix = eff.reactiveColorMix
+        val particleScale = eff.reactiveParticleScale
+
+        // -1. Blurred & darkened album art backdrop when ALBUM_ADAPTIVE is active and cover art exists
+        val artBmp = albumArtBitmap
+        if (isAlbumTheme && artBmp != null && w > 1f && h > 1f) {
+            drawImage(
+                image = artBmp,
+                dstSize = IntSize(w.toInt(), h.toInt()),
+                alpha = if (colors.isDark) 0.44f else 0.25f,
+                filterQuality = FilterQuality.Medium,
+            )
+            drawRect(
+                color = colors.bg.copy(alpha = if (colors.isDark) 0.54f else 0.68f),
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+            )
+        }
+
+        // Dynamic FFT-driven color shift (low=base/gold, mid=violet, high=cyan)
+        val midHighTint = lerp(reactiveViolet, reactiveCyan, high.coerceIn(0f, 1f))
+        val reactiveBase = lerp(colors.accent, midHighTint, colorMix * 0.85f)
+        val reactiveAccent = if (drop > 0.15f) lerp(reactiveBase, colors.gold, drop * 0.65f) else reactiveBase
+
+        // 0. Audio-reactive background pulse & spectral lane aura
+        if (bgPulse > 0.015f) {
+            val bgTint = lerp(reactiveAccent, colors.gold, drop * 0.5f)
+            if (cachedReactiveBrush == null || cachedReactiveHeight != h || cachedReactiveColor != bgTint) {
+                cachedReactiveHeight = h
+                cachedReactiveColor = bgTint
+                cachedReactiveBrush = Brush.verticalGradient(
+                    colors = listOf(bgTint.copy(alpha = 0.25f), Color.Transparent, bgTint.copy(alpha = 0.45f)),
+                    startY = 0f,
+                    endY = h,
+                )
+            }
+            drawRect(
+                brush = cachedReactiveBrush!!,
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+                alpha = (bgPulse * (if (colors.isDark) 0.55f else 0.32f)).coerceIn(0f, 1f),
+            )
+
+            // Subtle per-lane spectral energy bars along the bottom horizon
+            val barMaxH = 38.dp.toPx() * (0.4f + bgPulse * 0.85f)
+            for (lane in 0 until GameEngine.LANE_COUNT) {
+                val bandLevel = when (lane) {
+                    0 -> bass
+                    1 -> (bass * 0.55f + mid * 0.45f)
+                    2 -> (mid * 0.60f + high * 0.40f)
+                    else -> high
+                }
+                val barH = (bandLevel * barMaxH).coerceAtLeast(0f)
+                if (barH > 1.5f) {
+                    drawRect(
+                        color = reactiveAccent.copy(alpha = (0.14f + bandLevel * 0.24f).coerceIn(0f, 0.5f)),
+                        topLeft = Offset(lane * laneW + 4.dp.toPx() + shakeX, h - barH),
+                        size = Size(laneW - 8.dp.toPx(), barH),
+                    )
+                }
+            }
+        }
+
         // 1. Subtle lane flashes
         for (lane in 0 until GameEngine.LANE_COUNT) {
             val alpha = engine.laneFlashAlpha[lane]
@@ -126,7 +286,7 @@ fun GameCanvas(
                 val flashColor = if (engine.laneFlashError[lane]) {
                     colors.error.copy(alpha = alpha * 0.26f)
                 } else {
-                    colors.accent.copy(alpha = alpha * (if (colors.isDark) 0.14f else 0.08f))
+                    reactiveAccent.copy(alpha = alpha * (if (colors.isDark) 0.16f else 0.10f))
                 }
                 drawRect(
                     color = flashColor,
@@ -136,15 +296,114 @@ fun GameCanvas(
             }
         }
 
-        // 2. Crisp hairline lane dividers
+        // 2. Crisp hairline lane dividers (pulse subtly with mid/high frequencies)
+        val dividerColor = if (mid > 0.05f || drop > 0.05f) {
+            lerp(colors.hairline, reactiveAccent, (mid * 0.45f + drop * 0.35f).coerceIn(0f, 0.8f))
+        } else {
+            colors.hairline
+        }
+        val dividerStroke = (1f + mid * 0.7f + drop * 0.8f).dp.toPx()
         for (i in 1 until GameEngine.LANE_COUNT) {
             val x = i * laneW + shakeX
             drawLine(
-                color = colors.hairline,
+                color = dividerColor,
                 start = Offset(x, 0f),
                 end = Offset(x, h),
-                strokeWidth = 1.dp.toPx(),
+                strokeWidth = dividerStroke,
             )
+        }
+
+        // 2b. Winter Holiday: Audio-reactive parallax snowfall & twinkling edge/top garlands
+        if (isHoliday) {
+            val snowPool = eff.snowPool
+            val snowWhite = if (colors.isDark) Color(0xFFF0F9FF) else Color(0xFFFFFFFF)
+            for (sIdx in snowPool.indices) {
+                val flake = snowPool[sIdx]
+                val rPx = flake.radiusDp.dp.toPx() * (1f + bass * 0.25f)
+                val sx = flake.x * w + shakeX * 0.35f
+                val sy = flake.y * h
+                val a = (flake.alpha + drop * 0.16f).coerceIn(0f, 0.92f)
+                if (flake.parallaxLayer >= 2) {
+                    drawCircle(
+                        color = snowWhite.copy(alpha = a * 0.22f),
+                        radius = rPx * 1.85f,
+                        center = Offset(sx, sy),
+                    )
+                }
+                drawCircle(
+                    color = snowWhite.copy(alpha = a),
+                    radius = rPx,
+                    center = Offset(sx, sy),
+                )
+            }
+
+            // Festive side-edge garlands (vertical lights pulsing to beat/spectrum)
+            val bulbCountEdge = 12
+            val marginX = 5.dp.toPx()
+            val wireColor = colors.hairline.copy(alpha = 0.65f)
+            drawLine(
+                color = wireColor,
+                start = Offset(marginX, 0f),
+                end = Offset(marginX, h),
+                strokeWidth = 1.2.dp.toPx(),
+            )
+            drawLine(
+                color = wireColor,
+                start = Offset(w - marginX, 0f),
+                end = Offset(w - marginX, h),
+                strokeWidth = 1.2.dp.toPx(),
+            )
+            val beatTime = tick * 0.08f
+            for (b in 0 until bulbCountEdge) {
+                val by = ((b + 0.5f) / bulbCountEdge) * h
+                val bulbColorLeft = holidayGarlandPalette[b and 3]
+                val bulbColorRight = holidayGarlandPalette[(b + 2) and 3]
+                val pulseL = 0.45f + 0.55f * abs(sin(beatTime + b * 0.9f)) * (0.5f + bass * 0.6f + drop * 0.4f)
+                val pulseR = 0.45f + 0.55f * abs(sin(beatTime + b * 0.9f + 1.5f)) * (0.5f + high * 0.5f + mid * 0.4f + drop * 0.3f)
+                val radL = (2.6f + pulseL * 1.6f).dp.toPx()
+                val radR = (2.6f + pulseR * 1.6f).dp.toPx()
+                drawCircle(
+                    color = bulbColorLeft.copy(alpha = (0.18f * pulseL).coerceIn(0f, 0.45f)),
+                    radius = radL * 2.3f,
+                    center = Offset(marginX, by),
+                )
+                drawCircle(
+                    color = bulbColorLeft.copy(alpha = pulseL.coerceIn(0.35f, 0.95f)),
+                    radius = radL,
+                    center = Offset(marginX, by),
+                )
+                drawCircle(
+                    color = bulbColorRight.copy(alpha = (0.18f * pulseR).coerceIn(0f, 0.45f)),
+                    radius = radR * 2.3f,
+                    center = Offset(w - marginX, by),
+                )
+                drawCircle(
+                    color = bulbColorRight.copy(alpha = pulseR.coerceIn(0.35f, 0.95f)),
+                    radius = radR,
+                    center = Offset(w - marginX, by),
+                )
+            }
+
+            // Festive top-edge garland row
+            val topBulbs = 10
+            val topYBase = 6.dp.toPx()
+            for (b in 0 until topBulbs) {
+                val tx = ((b + 0.5f) / topBulbs) * w
+                val sag = sin((b.toFloat() / (topBulbs - 1)) * 3.14159f) * 8.dp.toPx()
+                val ty = topYBase + sag
+                val tc = holidayGarlandPalette[(b + 1) and 3]
+                val p = 0.45f + 0.55f * abs(sin(beatTime * 1.15f + b * 0.7f))
+                drawCircle(
+                    color = tc.copy(alpha = p * 0.25f),
+                    radius = 5.5.dp.toPx(),
+                    center = Offset(tx, ty),
+                )
+                drawCircle(
+                    color = tc.copy(alpha = p.coerceIn(0.4f, 0.95f)),
+                    radius = 2.6.dp.toPx(),
+                    center = Offset(tx, ty),
+                )
+            }
         }
 
         // 3. Subtle sweet-spot guide line + Fever golden pulse glow (cached vertical gradient)
@@ -179,14 +438,14 @@ fun GameCanvas(
             )
         }
         drawLine(
-            color = if (feverGlow > 0.2f) {
-                colors.gold.copy(alpha = 0.72f)
-            } else {
-                colors.hairline.copy(alpha = 0.7f)
+            color = when {
+                feverGlow > 0.2f -> colors.gold.copy(alpha = 0.72f)
+                high > 0.15f || drop > 0.10f -> lerp(colors.hairline, reactiveAccent, (high * 0.65f + drop * 0.55f).coerceIn(0f, 0.9f))
+                else -> colors.hairline.copy(alpha = 0.7f)
             },
             start = Offset(0f, guideY),
             end = Offset(w, guideY),
-            strokeWidth = if (feverGlow > 0.2f) 1.6.dp.toPx() else 1.dp.toPx(),
+            strokeWidth = if (feverGlow > 0.2f || drop > 0.2f) (1.6f + high * 1.4f).dp.toPx() else (1f + high * 0.9f).dp.toPx(),
         )
 
         // 4. Wrong tap flash marker
@@ -294,7 +553,7 @@ fun GameCanvas(
 
                         val fillFrac = tile.holdProgress.coerceIn(0f, 1f)
                         if (fillFrac > 0.01f) {
-                            val fillColor = if (engine.multiplier >= 3) colors.gold else colors.accent
+                            val fillColor = if (tile.isGold || engine.multiplier >= 3) colors.gold else colors.accent
                             fillSlantPath(
                                 target = slantFillPath,
                                 tile = tile,
@@ -389,7 +648,10 @@ fun GameCanvas(
                 }
 
                 TileState.ACTIVE, TileState.HOLDING -> {
+                    val isGoldTile = tile.isGold && !tile.isStartTile
                     val baseColor = when {
+                        isGoldTile -> colors.gold
+                        tile.isStartTile && isHoliday -> giftRibbonRed.copy(alpha = 0.94f)
                         tile.isStartTile -> colors.tilePrimary
                         tile.isLong -> colors.tileLong
                         else -> colors.tilePrimary
@@ -423,6 +685,32 @@ fun GameCanvas(
                         )
                     }
 
+                    if (isGoldTile) {
+                        drawRoundRect(
+                            color = goldBorder.copy(alpha = 0.85f),
+                            topLeft = Offset(rawLeft + 2.dp.toPx(), rawTop + 2.dp.toPx()),
+                            size = Size((rawWidth - 4.dp.toPx()).coerceAtLeast(4f), (rawHeight - 4.dp.toPx()).coerceAtLeast(4f)),
+                            cornerRadius = CornerRadius((cornerPx - 2.dp.toPx()).coerceAtLeast(4f), (cornerPx - 2.dp.toPx()).coerceAtLeast(4f)),
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                    } else if (isHoliday && !tile.isStartTile) {
+                        // Frosted ice rim + subtle crystalline sheen
+                        drawRoundRect(
+                            color = holidayFrostRim,
+                            topLeft = Offset(rawLeft + 1.5.dp.toPx(), rawTop + 1.5.dp.toPx()),
+                            size = Size((rawWidth - 3.dp.toPx()).coerceAtLeast(4f), (rawHeight - 3.dp.toPx()).coerceAtLeast(4f)),
+                            cornerRadius = CornerRadius((cornerPx - 1.5.dp.toPx()).coerceAtLeast(4f), (cornerPx - 1.5.dp.toPx()).coerceAtLeast(4f)),
+                            style = Stroke(width = 1.6.dp.toPx()),
+                        )
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.45f),
+                            start = Offset(rawLeft + 10.dp.toPx(), rawTop + 6.dp.toPx()),
+                            end = Offset(rawLeft + 22.dp.toPx(), rawTop + 16.dp.toPx()),
+                            strokeWidth = 2.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                    }
+
                     if (tile.isLong) {
                         val centerX = rawLeft + rawWidth * 0.5f
                         val anchorY = rawTop + rawHeight - 24.dp.toPx()
@@ -431,13 +719,14 @@ fun GameCanvas(
                         val fillFrac = tile.holdProgress.coerceIn(0f, 1f)
                         if (fillFrac > 0.01f) {
                             val fillH = rawHeight * fillFrac
-                            val fillColor = if (engine.multiplier >= 3) colors.gold else colors.accent
+                            val fillColor = when {
+                                isGoldTile -> goldBorder
+                                isHoliday -> Color(0xFF38BDF8)
+                                engine.multiplier >= 3 -> colors.gold
+                                else -> colors.accent
+                            }
                             drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(fillColor, fillColor.copy(alpha = 0.80f)),
-                                    startY = rawTop + rawHeight - fillH,
-                                    endY = rawTop + rawHeight,
-                                ),
+                                color = fillColor.copy(alpha = 0.88f),
                                 topLeft = Offset(rawLeft, rawTop + rawHeight - fillH),
                                 size = Size(rawWidth, fillH),
                                 cornerRadius = CornerRadius(cornerPx, cornerPx),
@@ -487,7 +776,51 @@ fun GameCanvas(
                         )
                     }
 
+                    if (isGoldTile && !tile.isLong && !tile.isStartTile) {
+                        drawContext.canvas.nativeCanvas.drawText(
+                            "★ ×2",
+                            rawLeft + rawWidth * 0.5f,
+                            rawTop + rawHeight * 0.54f,
+                            goldBadgePaint,
+                        )
+                    }
+
                     if (tile.isStartTile) {
+                        if (isHoliday) {
+                            // Gift box ribbons & bow on START tile
+                            val cx = rawLeft + rawWidth * 0.5f
+                            val cy = rawTop + rawHeight * 0.5f
+                            val ribbonW = 10.dp.toPx()
+                            drawRect(
+                                color = giftRibbonGold.copy(alpha = 0.88f),
+                                topLeft = Offset(cx - ribbonW * 0.5f, rawTop),
+                                size = Size(ribbonW, rawHeight),
+                            )
+                            drawRect(
+                                color = giftRibbonGold.copy(alpha = 0.88f),
+                                topLeft = Offset(rawLeft, cy - ribbonW * 0.45f),
+                                size = Size(rawWidth, ribbonW * 0.9f),
+                            )
+                            // Bow loops at top center
+                            drawCircle(
+                                color = giftRibbonGold,
+                                radius = 6.dp.toPx(),
+                                center = Offset(cx - 6.dp.toPx(), rawTop + 5.dp.toPx()),
+                                style = Stroke(width = 2.5.dp.toPx()),
+                            )
+                            drawCircle(
+                                color = giftRibbonGold,
+                                radius = 6.dp.toPx(),
+                                center = Offset(cx + 6.dp.toPx(), rawTop + 5.dp.toPx()),
+                                style = Stroke(width = 2.5.dp.toPx()),
+                            )
+                            drawRoundRect(
+                                color = colors.buttonBg.copy(alpha = 0.88f),
+                                topLeft = Offset(rawLeft + 8.dp.toPx(), cy - 13.dp.toPx()),
+                                size = Size((rawWidth - 16.dp.toPx()).coerceAtLeast(16f), 26.dp.toPx()),
+                                cornerRadius = CornerRadius(8.dp.toPx(), 8.dp.toPx()),
+                            )
+                        }
                         drawContext.canvas.nativeCanvas.drawText(
                             "СТАРТ",
                             rawLeft + rawWidth * 0.5f,
@@ -520,19 +853,20 @@ fun GameCanvas(
             )
         }
 
-        // 7. Minimalist particles (zero-allocation fixed pool)
+        // 7. Minimalist particles & Holiday confetti/sparklers (zero-allocation fixed pool, scaled by FFT)
         val pool = engine.particlePool
         for (i in pool.indices) {
             val p = pool[i]
             if (!p.active) continue
             val color = when {
                 p.isGold -> colors.gold
-                p.isAccent -> colors.accent
-                else -> colors.textPrimary
+                isHoliday && p.colorKind == 2 -> holidayGarlandPalette[i and 3]
+                p.isAccent -> reactiveAccent
+                else -> lerp(colors.textPrimary, reactiveAccent, colorMix * 0.45f)
             }
             drawCircle(
-                color = color.copy(alpha = p.life.coerceIn(0f, 1f) * 0.82f),
-                radius = p.radiusDp.dp.toPx() * (0.4f + 0.6f * p.life),
+                color = color.copy(alpha = p.life.coerceIn(0f, 1f) * 0.88f),
+                radius = p.radiusDp.dp.toPx() * (0.4f + 0.6f * p.life) * particleScale,
                 center = Offset(p.x * w + shakeX, p.y * h),
             )
         }
@@ -543,7 +877,7 @@ fun GameCanvas(
             val alpha = (1f - lbl.progress).coerceIn(0f, 1f)
             val lblColor = when {
                 lbl.isGold -> colors.gold
-                lbl.isAccent -> colors.accent
+                lbl.isAccent -> reactiveAccent
                 else -> colors.textPrimary
             }
             floatTextPaint.color = lblColor.copy(alpha = alpha).toArgb()
@@ -554,6 +888,7 @@ fun GameCanvas(
                 floatTextPaint,
             )
         }
+    }
     }
 }
 

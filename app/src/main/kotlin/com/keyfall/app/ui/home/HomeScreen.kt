@@ -7,6 +7,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,23 +23,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
@@ -48,6 +56,8 @@ import com.keyfall.app.data.CompletionAndSpeedPolicy
 import com.keyfall.app.data.CustomPlaylist
 import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.Difficulty
+import com.keyfall.app.game.PlaylistPlayOrder
+import com.keyfall.app.game.Snowflake
 import com.keyfall.app.game.SpeedProgression
 import com.keyfall.app.game.Track
 import com.keyfall.app.game.TrackLibrary
@@ -55,8 +65,12 @@ import com.keyfall.app.ui.AppUiState
 import com.keyfall.app.ui.home.overlays.AudioOffsetOverlay
 import com.keyfall.app.ui.home.overlays.ImportTrackOverlay
 import com.keyfall.app.ui.home.overlays.PlaylistEditorOverlay
+import com.keyfall.app.ui.home.overlays.SettingsOverlay
 import com.keyfall.app.ui.home.overlays.SpeedSelectorOverlay
+import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.KeyfallTheme
+import kotlin.math.sin
+import kotlin.random.Random
 
 private sealed interface SpeedPickerTarget {
     data class TrackTarget(val track: Track) : SpeedPickerTarget
@@ -78,30 +92,98 @@ fun HomeScreen(
     onToggleSound: () -> Unit,
     onToggleHaptics: () -> Unit,
     onToggleTheme: () -> Unit,
+    onCycleQuickGameTheme: () -> Unit = {},
+    onSetGameTheme: (GameTheme) -> Unit = {},
+    onPlayHolidayBells: () -> Unit = {},
     onTogglePreview: (Track) -> Unit,
-    onSelectTrack: (Track, Float) -> Unit,
+    onSelectTrack: (Track, Float, startInEndless: Boolean, chillMode: Boolean) -> Unit,
     onCreatePlaylist: (name: String, trackIds: List<String>) -> Unit = { _, _ -> },
     onUpdatePlaylist: (CustomPlaylist) -> Unit = {},
     onDeletePlaylist: (String) -> Unit = {},
-    onLaunchPlaylist: (CustomPlaylist, Float) -> Unit = { _, _ -> },
+    onLaunchPlaylist: (CustomPlaylist, Float, chillMode: Boolean, playOrder: PlaylistPlayOrder) -> Unit = { _, _, _, _ -> },
     onOpenUpdate: (AppUpdateInfo) -> Unit = {},
 ) {
     val colors = KeyfallTheme.colors
+    val isHoliday = uiState.gameTheme == GameTheme.WINTER_HOLIDAY
     var showImportDialog by remember { mutableStateOf(false) }
     var showOffsetDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var speedPickerTarget by remember { mutableStateOf<SpeedPickerTarget?>(null) }
     var showPlaylistEditor by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<CustomPlaylist?>(null) }
     var editorSessionKey by remember { mutableIntStateOf(0) }
 
     val customTracks = remember(uiState.tracks) { uiState.tracks.filter { it.isCustomAudio } }
+    val holidayTracks = remember(uiState.tracks) { uiState.tracks.filter { it.isHoliday } }
+    val regularTracks = remember(uiState.tracks) { uiState.tracks.filter { !it.isCustomAudio && !it.isHoliday } }
     val customTracksById = remember(customTracks) { customTracks.associateBy { it.id } }
+
+    val listState = rememberLazyListState()
+    var snappedToTopOnLoad by remember { mutableStateOf(false) }
+    LaunchedEffect(customTracks.size, uiState.playlists.size) {
+        if (!snappedToTopOnLoad && (customTracks.isNotEmpty() || uiState.playlists.isNotEmpty())) {
+            listState.scrollToItem(0)
+            snappedToTopOnLoad = true
+        }
+    }
+
+    // Lightweight zero-allocation ambient snowfall loop for Winter Holiday lobby
+    val lobbySnow = remember {
+        Array(36) { idx ->
+            val rng = Random(4411L + idx * 53L)
+            Snowflake(
+                x = rng.nextFloat(),
+                y = rng.nextFloat(),
+                baseSpeedY = 0.032f + rng.nextFloat() * 0.038f,
+                radiusDp = 1.6f + rng.nextFloat() * 2.4f,
+                alpha = 0.25f + rng.nextFloat() * 0.40f,
+                phaseRad = rng.nextFloat() * 6.283f,
+                swayFreq = 0.8f + rng.nextFloat() * 0.9f,
+                parallaxLayer = idx % 3,
+            )
+        }
+    }
+    var lobbySnowTick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(isHoliday) {
+        if (!isHoliday) return@LaunchedEffect
+        var lastNs = withFrameNanos { it }
+        while (true) {
+            val now = withFrameNanos { it }
+            val dt = ((now - lastNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+            lastNs = now
+            for (i in lobbySnow.indices) {
+                val f = lobbySnow[i]
+                f.phaseRad += dt * f.swayFreq
+                f.y += f.baseSpeedY * dt
+                f.x += sin(f.phaseRad) * 0.018f * dt
+                if (f.y > 1.03f) f.y = -0.03f
+                if (f.x > 1.03f) f.x -= 1.06f else if (f.x < -0.03f) f.x += 1.06f
+            }
+            lobbySnowTick++
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.bg)
     ) {
+        if (isHoliday) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val _t = lobbySnowTick
+                val w = size.width
+                val h = size.height
+                val flakeColor = if (colors.isDark) Color(0xFFF0F9FF) else Color(0xFF93C5FD)
+                for (i in lobbySnow.indices) {
+                    val f = lobbySnow[i]
+                    drawCircle(
+                        color = flakeColor.copy(alpha = f.alpha),
+                        radius = f.radiusDp.dp.toPx(),
+                        center = Offset(f.x * w, f.y * h),
+                    )
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -110,29 +192,32 @@ fun HomeScreen(
         ) {
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Top controls row
+            // Top HUD: Logo + Quick Theme Switcher (NEON / WINTER_HOLIDAY) + Settings Button
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                PianoLogoMark()
+                PianoLogoMark(
+                    isHoliday = isHoliday,
+                    onClick = { if (isHoliday) onPlayHolidayBells() },
+                )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val themeChipLabel = when (uiState.gameTheme) {
+                        GameTheme.WINTER_HOLIDAY -> "❄️ Зима"
+                        GameTheme.NEON -> "⚡ Неон"
+                        GameTheme.ALBUM_ADAPTIVE -> "🎨 Обложка"
+                    }
                     TogglePill(
-                        label = if (uiState.darkTheme) "Ночь" else "День",
-                        active = uiState.darkTheme,
-                        onClick = onToggleTheme,
+                        label = themeChipLabel,
+                        active = uiState.gameTheme == GameTheme.WINTER_HOLIDAY,
+                        onClick = onCycleQuickGameTheme,
                     )
                     TogglePill(
-                        label = if (uiState.soundEnabled) "Звук" else "Тихо",
-                        active = uiState.soundEnabled,
-                        onClick = onToggleSound,
-                    )
-                    TogglePill(
-                        label = "Вибро",
-                        active = uiState.hapticsEnabled,
-                        onClick = onToggleHaptics,
+                        label = "⚙ Настройки",
+                        active = showSettingsDialog,
+                        onClick = { showSettingsDialog = true },
                     )
                 }
             }
@@ -191,8 +276,14 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                val subtitleLabel = when {
+                    isHoliday && uiState.darkTheme -> "ЗИМНЯЯ СКАЗКА · НОЧЬ"
+                    isHoliday -> "ЗИМНЯЯ СКАЗКА · ПРАЗДНИК"
+                    uiState.darkTheme -> "КЛАССИКА+ · НОЧЬ"
+                    else -> "КЛАССИКА+ · РИТМ И РЕАКЦИЯ"
+                }
                 Text(
-                    text = if (uiState.darkTheme) "КЛАССИКА+ · НОЧЬ" else "КЛАССИКА+ · РИТМ И РЕАКЦИЯ",
+                    text = subtitleLabel,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.4.sp,
@@ -216,7 +307,7 @@ fun HomeScreen(
 
             Spacer(modifier = Modifier.height(20.dp))
 
-            // Section header + BT offset
+            // Clean section header with count (BT offset moved neatly into SettingsOverlay)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -229,31 +320,24 @@ fun HomeScreen(
                     letterSpacing = 1.5.sp,
                     color = colors.textLight,
                 )
-
-                val offsetText = when {
-                    uiState.audioOffsetMs > 0 -> "BT +${uiState.audioOffsetMs}мс"
-                    uiState.audioOffsetMs < 0 -> "BT ${uiState.audioOffsetMs}мс"
-                    else -> "BT 0мс"
-                }
-                Surface(
-                    onClick = { showOffsetDialog = true },
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (uiState.audioOffsetMs != 0) colors.goldSoft else colors.surface,
-                    border = BorderStroke(
-                        1.dp,
-                        if (uiState.audioOffsetMs != 0) colors.gold.copy(alpha = 0.45f) else colors.hairline,
-                    ),
-                ) {
-                    Text(
-                        text = offsetText,
-                        style = TextStyle(
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum",
-                            color = if (uiState.audioOffsetMs != 0) colors.gold else colors.textMuted,
-                        ),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
+                if (uiState.audioOffsetMs != 0) {
+                    Surface(
+                        onClick = { showOffsetDialog = true },
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.goldSoft,
+                        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.45f)),
+                    ) {
+                        Text(
+                            text = if (uiState.audioOffsetMs > 0) "BT +${uiState.audioOffsetMs}мс" else "BT ${uiState.audioOffsetMs}мс",
+                            style = TextStyle(
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                                color = colors.gold,
+                            ),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
                 }
             }
 
@@ -382,6 +466,7 @@ fun HomeScreen(
             Spacer(modifier = Modifier.height(10.dp))
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 32.dp),
@@ -406,11 +491,7 @@ fun HomeScreen(
                             preferredSpeed = prefSpeed,
                             onPlay = {
                                 if (resolvedTracks.isNotEmpty()) {
-                                    if (playlistCompleted) {
-                                        speedPickerTarget = SpeedPickerTarget.PlaylistTarget(playlist, resolvedTracks)
-                                    } else {
-                                        onLaunchPlaylist(playlist, 1.0f)
-                                    }
+                                    speedPickerTarget = SpeedPickerTarget.PlaylistTarget(playlist, resolvedTracks)
                                 }
                             },
                             onEdit = {
@@ -421,10 +502,12 @@ fun HomeScreen(
                             onDelete = { onDeletePlaylist(playlist.id) },
                         )
                     }
+                }
 
-                    item(key = "tracks_divider") {
+                if (customTracks.isNotEmpty()) {
+                    item(key = "custom_tracks_divider") {
                         Text(
-                            text = "ВСЕ ТРЕКИ",
+                            text = "МОИ АУДИОТРЕКИ (${customTracks.size})",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.4.sp,
@@ -432,9 +515,87 @@ fun HomeScreen(
                             modifier = Modifier.padding(top = 6.dp),
                         )
                     }
+                    items(customTracks, key = { it.id }) { track ->
+                        val best = uiState.bestScores[track.id] ?: 0
+                        val rank = uiState.bestRanks[track.id] ?: TrackRank.NONE
+                        val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
+                            trackId = track.id,
+                            completedTrackIds = uiState.completedTrackIds,
+                        )
+                        val prefSpeed = uiState.preferredSpeeds[track.id]
+                            ?: SpeedProgression.MIN_START_MULTIPLIER
+                        TrackCard(
+                            track = track,
+                            bestScore = best,
+                            bestRank = rank,
+                            stars = when {
+                                best >= 160 -> 3
+                                best >= 80 -> 2
+                                best >= 30 -> 1
+                                else -> 0
+                            },
+                            isCompleted = isCompleted,
+                            preferredSpeed = prefSpeed,
+                            isPreviewing = uiState.previewingTrackId == track.id,
+                            onTogglePreview = { onTogglePreview(track) },
+                            onDelete = { onDeleteCustomTrack(track.id) },
+                            onClick = { speedPickerTarget = SpeedPickerTarget.TrackTarget(track) },
+                        )
+                    }
                 }
 
-                items(uiState.tracks, key = { it.id }) { track ->
+                if (holidayTracks.isNotEmpty()) {
+                    item(key = "holiday_tracks_divider") {
+                        Text(
+                            text = "НОВОГОДНИЕ ❄️ (${holidayTracks.size})",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp,
+                            color = colors.accent,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    items(holidayTracks, key = { it.id }) { track ->
+                        val best = uiState.bestScores[track.id] ?: 0
+                        val rank = uiState.bestRanks[track.id] ?: TrackRank.NONE
+                        val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
+                            trackId = track.id,
+                            completedTrackIds = uiState.completedTrackIds,
+                        )
+                        val prefSpeed = uiState.preferredSpeeds[track.id]
+                            ?: SpeedProgression.MIN_START_MULTIPLIER
+                        TrackCard(
+                            track = track,
+                            bestScore = best,
+                            bestRank = rank,
+                            stars = when {
+                                best >= 160 -> 3
+                                best >= 80 -> 2
+                                best >= 30 -> 1
+                                else -> 0
+                            },
+                            isCompleted = isCompleted,
+                            preferredSpeed = prefSpeed,
+                            isPreviewing = uiState.previewingTrackId == track.id,
+                            onTogglePreview = { onTogglePreview(track) },
+                            onDelete = null,
+                            onClick = { speedPickerTarget = SpeedPickerTarget.TrackTarget(track) },
+                        )
+                    }
+                }
+
+                item(key = "classic_tracks_divider") {
+                    Text(
+                        text = "КЛАССИКА И ХИТЫ (${regularTracks.size})",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp,
+                        color = colors.textLight,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
+
+                items(regularTracks, key = { it.id }) { track ->
                     val best = uiState.bestScores[track.id] ?: 0
                     val rank = uiState.bestRanks[track.id] ?: TrackRank.NONE
                     val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
@@ -457,21 +618,35 @@ fun HomeScreen(
                         preferredSpeed = prefSpeed,
                         isPreviewing = uiState.previewingTrackId == track.id,
                         onTogglePreview = { onTogglePreview(track) },
-                        onDelete = if (track.isCustomAudio) {
-                            { onDeleteCustomTrack(track.id) }
-                        } else {
-                            null
-                        },
-                        onClick = {
-                            if (isCompleted) {
-                                speedPickerTarget = SpeedPickerTarget.TrackTarget(track)
-                            } else {
-                                onSelectTrack(track, 1.0f)
-                            }
-                        },
+                        onDelete = null,
+                        onClick = { speedPickerTarget = SpeedPickerTarget.TrackTarget(track) },
                     )
                 }
             }
+        }
+
+        // Settings modal overlay
+        AnimatedVisibility(
+            visible = showSettingsDialog,
+            enter = fadeIn() + scaleIn(initialScale = 0.95f),
+            exit = fadeOut(),
+        ) {
+            SettingsOverlay(
+                darkTheme = uiState.darkTheme,
+                gameTheme = uiState.gameTheme,
+                soundEnabled = uiState.soundEnabled,
+                hapticsEnabled = uiState.hapticsEnabled,
+                audioOffsetMs = uiState.audioOffsetMs,
+                onToggleDarkTheme = onToggleTheme,
+                onSelectGameTheme = onSetGameTheme,
+                onToggleSound = onToggleSound,
+                onToggleHaptics = onToggleHaptics,
+                onOpenBluetoothCalibration = {
+                    showSettingsDialog = false
+                    showOffsetDialog = true
+                },
+                onDismiss = { showSettingsDialog = false },
+            )
         }
 
         // Import difficulty chooser overlay
@@ -503,7 +678,7 @@ fun HomeScreen(
             )
         }
 
-        // Pre-launch speed selector overlay
+        // Pre-launch setup overlay (Chill Zone, Playlist order, Endless unlock, Speed)
         AnimatedVisibility(
             visible = speedPickerTarget != null,
             enter = fadeIn() + scaleIn(initialScale = 0.95f),
@@ -519,10 +694,24 @@ fun HomeScreen(
                     is SpeedPickerTarget.TrackTarget -> target.track.title
                     is SpeedPickerTarget.PlaylistTarget -> target.playlist.name
                 }
+                val isCompleted = when (target) {
+                    is SpeedPickerTarget.TrackTarget -> CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
+                        trackId = target.track.id,
+                        completedTrackIds = uiState.completedTrackIds,
+                    )
+                    is SpeedPickerTarget.PlaylistTarget -> CompletionAndSpeedPolicy.isPlaylistSpeedSelectionUnlocked(
+                        trackIds = target.resolvedTracks.map { it.id },
+                        completedTrackIds = uiState.completedTrackIds,
+                    )
+                }
                 val targetSubtitle = when (target) {
-                    is SpeedPickerTarget.TrackTarget -> "Трек пройден · можно выбрать начальную скорость"
+                    is SpeedPickerTarget.TrackTarget -> if (isCompleted) {
+                        "Трек пройден · доступны скорость и бесконечный режим"
+                    } else {
+                        "${target.track.composer} · настройки перед стартом"
+                    }
                     is SpeedPickerTarget.PlaylistTarget ->
-                        "Плейлист (${target.resolvedTracks.size} треков) · все треки пройдены"
+                        "Плейлист (${target.resolvedTracks.size} треков) · выбор порядка и режима"
                 }
                 val initialSpeed = uiState.preferredSpeeds[targetKey]
                     ?: SpeedProgression.MIN_START_MULTIPLIER
@@ -530,13 +719,19 @@ fun HomeScreen(
                     SpeedSelectorOverlay(
                         title = targetTitle,
                         subtitle = targetSubtitle,
+                        isPlaylist = target is SpeedPickerTarget.PlaylistTarget,
+                        isCompleted = isCompleted,
+                        isEndlessTrack = target is SpeedPickerTarget.TrackTarget && target.track.isEndless,
                         initialSpeed = initialSpeed,
+                        initialPlayOrder = uiState.playlistPlayOrder,
                         onDismiss = { speedPickerTarget = null },
-                        onStart = { chosenSpeed ->
+                        onStart = { chosenSpeed, startEndless, chillMode, playOrder ->
                             speedPickerTarget = null
                             when (target) {
-                                is SpeedPickerTarget.TrackTarget -> onSelectTrack(target.track, chosenSpeed)
-                                is SpeedPickerTarget.PlaylistTarget -> onLaunchPlaylist(target.playlist, chosenSpeed)
+                                is SpeedPickerTarget.TrackTarget ->
+                                    onSelectTrack(target.track, chosenSpeed, startEndless, chillMode)
+                                is SpeedPickerTarget.PlaylistTarget ->
+                                    onLaunchPlaylist(target.playlist, chosenSpeed, chillMode, playOrder)
                             }
                         },
                     )
@@ -613,12 +808,23 @@ private fun DismissibleErrorBanner(
 }
 
 @Composable
-private fun PianoLogoMark() {
+private fun PianoLogoMark(
+    isHoliday: Boolean = false,
+    onClick: () -> Unit = {},
+) {
     val colors = KeyfallTheme.colors
-    Canvas(modifier = Modifier.size(width = 46.dp, height = 28.dp)) {
+    Canvas(
+        modifier = Modifier
+            .size(width = 52.dp, height = 38.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
+    ) {
         val gap = 4.dp.toPx()
-        val keyW = (size.width - gap * 3) / 4f
-        val heights = listOf(0.68f, 1.0f, 0.82f, 0.56f)
+        val keyW = (size.width - gap * 3 - 6.dp.toPx()) / 4f
+        val heights = listOf(0.50f, 0.72f, 0.60f, 0.42f)
         heights.forEachIndexed { idx, frac ->
             val h = size.height * frac
             val color = if (idx == 1) colors.accent else colors.textPrimary
@@ -627,6 +833,34 @@ private fun PianoLogoMark() {
                 topLeft = Offset(idx * (keyW + gap), size.height - h),
                 size = Size(keyW, h),
                 cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+            )
+        }
+        if (isHoliday) {
+            // Tall crimson Santa cap with white fur brim and drooping right pom-pom
+            val brimY = size.height * 0.28f
+            val hatLeft = keyW + gap - 3.dp.toPx()
+            val hatRight = hatLeft + keyW * 1.75f
+            val hatPeakX = hatLeft + (hatRight - hatLeft) * 0.55f
+            val hatPeakY = 1.5.dp.toPx()
+            val pomX = hatRight + 5.5.dp.toPx()
+            val pomY = 7.5.dp.toPx()
+            val hatPath = Path().apply {
+                moveTo(hatLeft, brimY)
+                quadraticTo(hatPeakX - 2.dp.toPx(), hatPeakY, pomX, pomY)
+                lineTo(hatRight, brimY)
+                close()
+            }
+            drawPath(path = hatPath, color = Color(0xFFE11D48))
+            drawRoundRect(
+                color = Color.White,
+                topLeft = Offset(hatLeft - 2.dp.toPx(), brimY - 2.5.dp.toPx()),
+                size = Size((hatRight - hatLeft) + 4.dp.toPx(), 5.5.dp.toPx()),
+                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+            )
+            drawCircle(
+                color = Color.White,
+                radius = 3.8.dp.toPx(),
+                center = Offset(pomX, pomY),
             )
         }
     }
@@ -691,7 +925,7 @@ fun HomeScreenPreview() {
             onToggleHaptics = {},
             onToggleTheme = {},
             onTogglePreview = {},
-            onSelectTrack = { _, _ -> },
+            onSelectTrack = { _, _, _, _ -> },
         )
     }
 }
