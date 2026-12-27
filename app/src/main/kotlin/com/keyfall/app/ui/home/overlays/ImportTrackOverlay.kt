@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -37,14 +39,18 @@ import com.keyfall.app.ui.theme.KeyfallTheme
 fun ImportTrackOverlay(
     onDismiss: () -> Unit,
     onPickFile: (Difficulty) -> Unit,
+    proMlEnabled: Boolean = true,
+    onToggleProMl: () -> Unit = {},
 ) {
     val colors = KeyfallTheme.colors
     var selectedDiff by remember { mutableStateOf(Difficulty.MEDIUM) }
-    val options = listOf(
-        Difficulty.EASY to "Спокойный ритм",
-        Difficulty.MEDIUM to "Сбалансированно",
-        Difficulty.HARD to "Максимум нот",
-    )
+    val options = remember {
+        listOf(
+            Difficulty.EASY to "Спокойный ритм",
+            Difficulty.MEDIUM to "Сбалансированно",
+            Difficulty.HARD to "Максимум нот",
+        )
+    }
 
     Box(
         modifier = Modifier
@@ -71,7 +77,11 @@ fun ImportTrackOverlay(
             border = BorderStroke(1.dp, colors.hairline),
             shadowElevation = 14.dp,
         ) {
-            Column(modifier = Modifier.padding(24.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(24.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
                 Text(
                     text = "СВОЙ ТРЕК",
                     fontSize = 11.sp,
@@ -140,6 +150,53 @@ fun ImportTrackOverlay(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Surface(
+                    onClick = onToggleProMl,
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.surface,
+                    border = BorderStroke(1.dp, colors.hairline),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Pro-анализ (ИИ)",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                            )
+                            Text(
+                                text = "Умное распознавание живого ритма и сложных треков",
+                                fontSize = 11.sp,
+                                color = colors.textMuted,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (proMlEnabled) colors.accentSoft else colors.card,
+                            border = BorderStroke(
+                                1.dp,
+                                if (proMlEnabled) colors.accent.copy(alpha = 0.45f) else colors.hairline,
+                            ),
+                        ) {
+                            Text(
+                                text = if (proMlEnabled) "Вкл" else "Выкл",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (proMlEnabled) colors.accent else colors.textMuted,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
                         }
                     }
                 }

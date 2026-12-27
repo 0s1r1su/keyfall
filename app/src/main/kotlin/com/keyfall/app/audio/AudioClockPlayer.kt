@@ -61,8 +61,8 @@ internal fun computeNextSmoothAudioTimeSec(
  * - Uses non-blocking async ExoPlayer preparation & standby pre-buffering on the Main Looper.
  * - Audio playback is strictly locked to 1.0x (`PlaybackParameters.DEFAULT`) so original pitch
  *   and tempo are preserved while visual Highway Speed scales independently.
- * - Master timer uses monotonic `System.nanoTime()` with soft PLL drift correction toward
- *   `exoPlayer.currentPosition` and a strict no-rollback guarantee.
+ * - Master timer uses monotonic `System.nanoTime()` with a 2-state [KalmanAudioClock]
+ *   fusing `exoPlayer.currentPosition` measurements and a strict no-rollback guarantee.
  * - Emits zero-allocation `KeyfallClock` timing telemetry under `BuildConfig.DEBUG`.
  */
 class AudioClockPlayer(context: Context) : AudioClockController {
@@ -71,8 +71,11 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         private const val TAG = "AudioClockPlayer"
         private const val CLOCK_TAG = "KeyfallClock"
         private const val FIXED_AUDIO_SPEED = 1.0f
-        private const val MAX_DRIFT_CORRECTION_PER_FRAME_SEC = 0.015f
-        private const val HARD_SNAP_THRESHOLD_SEC = 1.2f
+        private const val HARD_SNAP_THRESHOLD_SEC = KalmanAudioClock.HARD_SNAP_THRESHOLD_SEC
+        private const val KALMAN_UPDATE_INTERVAL_SEC = 0.060f
+        private const val WARMUP_ZERO_GRACE_SEC = 1.5f
+        private const val STALL_SNAP_MIN_DURATION_SEC = 0.5f
+        private const val FAR_FORWARD_SNAP_DURATION_SEC = 0.35f
         private const val TELEMETRY_INTERVAL_MS = 500L
         private const val MAIN_SYNC_TIMEOUT_MS = 2500L
     }
@@ -80,6 +83,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
     private val appContext: Context = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
     private val generation = AtomicLong(0L)
+    private val kalmanClock = KalmanAudioClock(0f)
 
     private var primaryPlayer: ExoPlayer? = null
     private var currentFilePath: String? = null
@@ -90,6 +94,11 @@ class AudioClockPlayer(context: Context) : AudioClockController {
 
     private var pendingStartAfterPrepare = false
     private var stalePosDurationSec = 0f
+    private var timeSinceLastKalmanUpdateSec = 0f
+    private var elapsedSinceStartSec = 0f
+    private var farForwardDurationSec = 0f
+    private var hasReceivedNonZeroPos = false
+    private var lastKalmanRawPosMs = -1L
 
     private var standbyPlayer: ExoPlayer? = null
     private var standbyFilePath: String? = null
@@ -100,7 +109,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
     private var backwardEventsCount = 0
     private var lastRawAudioPosMs = -1L
     private var lastTelemetryLogMs = 0L
-    private val telemetrySb = StringBuilder(128)
+    private val telemetrySb = StringBuilder(160)
 
     @Volatile
     private var errorListener: ((String) -> Unit)? = null
@@ -133,12 +142,9 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             isPrepared = false
             isPlaying = false
             hasCompleted = false
-            smoothTimeSec = 0f
-            lastPollNanos = 0L
             pendingStartAfterPrepare = false
-            stalePosDurationSec = 0f
+            resetClockState(0f)
             backwardEventsCount = 0
-            lastRawAudioPosMs = -1L
             lastTelemetryLogMs = 0L
 
             preparePrimaryOnMain(filePath, muted, gen)
@@ -219,14 +225,12 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             if (!isPrepared) {
                 pendingStartAfterPrepare = true
                 hasCompleted = false
-                smoothTimeSec = 0f
-                lastPollNanos = 0L
+                resetClockState(0f)
                 return@runOnMainSync
             }
             pendingStartAfterPrepare = false
             hasCompleted = false
-            smoothTimeSec = 0f
-            lastPollNanos = 0L
+            resetClockState(0f)
             startExoPlayerOnMain(player)
         }
     }
@@ -301,10 +305,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                 isPrepared = wasReady
                 isPlaying = false
                 hasCompleted = false
-                smoothTimeSec = 0f
-                lastPollNanos = 0L
-                stalePosDurationSec = 0f
-                lastRawAudioPosMs = -1L
+                resetClockState(0f)
                 pendingStartAfterPrepare = !wasReady
 
                 releasePlayerSafe(oldPrimary)
@@ -356,6 +357,12 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                 if (posMs >= 0L) {
                     smoothTimeSec = maxOf(smoothTimeSec, posMs / 1000f)
                 }
+                kalmanClock.reset(smoothTimeSec)
+                timeSinceLastKalmanUpdateSec = 0f
+                stalePosDurationSec = 0f
+                farForwardDurationSec = 0f
+                lastKalmanRawPosMs = if (posMs >= 0L) posMs else -1L
+                lastRawAudioPosMs = lastKalmanRawPosMs
                 isPlaying = true
             } catch (e: Exception) {
                 AppLog.w(TAG, "ExoPlayer resume failed", e)
@@ -404,6 +411,9 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         if (player == null || !isPrepared || !isPlaying) return smoothTimeSec
 
         val baseSmooth = smoothTimeSec
+        timeSinceLastKalmanUpdateSec += elapsedSec
+        elapsedSinceStartSec += elapsedSec
+
         val rawPosMs: Long? = try {
             val pos = player.currentPosition
             if (pos >= 0L) pos else null
@@ -412,8 +422,21 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             null
         }
 
-        // Ignore brief AudioHAL step plateaus (e.g. ~200-250ms Android AudioTrack timestamp intervals)
-        // so System.nanoTime() glides smoothly at 1.0x instead of braking against a stale reading.
+        // During initial AudioTrack priming on real hardware, ExoPlayer reports 0 ms while
+        // audio has not yet begun outputting. Hold the Kalman clock at baseSmooth instead of
+        // letting nanoTime run ~160 ms ahead of actual audio playback.
+        val isWarmupZero = !hasReceivedNonZeroPos &&
+            rawPosMs == 0L &&
+            elapsedSinceStartSec < WARMUP_ZERO_GRACE_SEC
+        val predicted = if (isWarmupZero) {
+            kalmanClock.reset(baseSmooth)
+            baseSmooth
+        } else {
+            kalmanClock.predict(elapsedSec)
+        }
+
+        // Track AudioHAL step plateaus so stale readings never pull the Kalman estimate back.
+        val prevStaleDurationSec = stalePosDurationSec
         val isStaleSample = rawPosMs != null && rawPosMs == lastRawAudioPosMs
         if (isStaleSample) {
             stalePosDurationSec += elapsedSec
@@ -421,27 +444,41 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             stalePosDurationSec = 0f
         }
 
-        val actualPosSec: Float? = when {
-            rawPosMs == null -> null
-            isStaleSample && stalePosDurationSec <= 0.35f -> null
-            else -> {
-                val posSec = rawPosMs / 1000f
-                val predicted = baseSmooth + elapsedSec * FIXED_AUDIO_SPEED
-                // 18ms deadband prevents micro-oscillation from 20ms AudioTrack granularity
-                if (abs(posSec - predicted) <= 0.018f) null else posSec
+        val hasNewForKalman = rawPosMs != null && rawPosMs != lastKalmanRawPosMs
+        if (rawPosMs != null && !isWarmupZero && hasNewForKalman &&
+            (timeSinceLastKalmanUpdateSec >= KALMAN_UPDATE_INTERVAL_SEC ||
+                (!hasReceivedNonZeroPos && rawPosMs > 0L))
+        ) {
+            val posSec = rawPosMs / 1000f
+            val innovation = posSec - predicted
+            if (innovation > HARD_SNAP_THRESHOLD_SEC) {
+                farForwardDurationSec += timeSinceLastKalmanUpdateSec
+            } else {
+                farForwardDurationSec = 0f
             }
+            val sustainedStallSnap = innovation > HARD_SNAP_THRESHOLD_SEC &&
+                (prevStaleDurationSec > STALL_SNAP_MIN_DURATION_SEC ||
+                    farForwardDurationSec >= FAR_FORWARD_SNAP_DURATION_SEC)
+
+            if (!hasReceivedNonZeroPos && rawPosMs > 0L) {
+                hasReceivedNonZeroPos = true
+                if (elapsedSinceStartSec < WARMUP_ZERO_GRACE_SEC && abs(innovation) > KalmanAudioClock.OUTLIER_THRESHOLD_SEC) {
+                    kalmanClock.reset(maxOf(baseSmooth, posSec))
+                } else {
+                    kalmanClock.update(posSec, forceSnapIfFar = sustainedStallSnap)
+                }
+            } else {
+                kalmanClock.update(posSec, forceSnapIfFar = sustainedStallSnap)
+            }
+            if (sustainedStallSnap) {
+                farForwardDurationSec = 0f
+            }
+            lastKalmanRawPosMs = rawPosMs
+            timeSinceLastKalmanUpdateSec = 0f
         }
 
-        val computed = computeNextSmoothAudioTimeSec(
-            currentSmoothSec = baseSmooth,
-            dt = elapsedSec,
-            appliedSpeed = FIXED_AUDIO_SPEED,
-            actualPosSec = actualPosSec,
-            maxCorrectionPerFrameSec = MAX_DRIFT_CORRECTION_PER_FRAME_SEC,
-            hardSnapThresholdSec = HARD_SNAP_THRESHOLD_SEC,
-        )
-
-        var nextSmooth = computed
+        val kalmanTime = kalmanClock.currentTimeSec
+        var nextSmooth = kalmanTime
         if (nextSmooth < baseSmooth) {
             backwardEventsCount++
             nextSmooth = baseSmooth
@@ -458,6 +495,19 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         return nextSmooth
     }
 
+    private fun resetClockState(startTimeSec: Float) {
+        smoothTimeSec = startTimeSec
+        lastPollNanos = 0L
+        stalePosDurationSec = 0f
+        timeSinceLastKalmanUpdateSec = 0f
+        elapsedSinceStartSec = 0f
+        farForwardDurationSec = 0f
+        hasReceivedNonZeroPos = false
+        lastKalmanRawPosMs = -1L
+        lastRawAudioPosMs = -1L
+        kalmanClock.reset(startTimeSec)
+    }
+
     private fun logClockTelemetry(rawPosMs: Long?, songTimeSec: Float) {
         val nowMs = SystemClock.elapsedRealtime()
         val songTimeMs = (songTimeSec * 1000f).toLong()
@@ -471,11 +521,26 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             telemetrySb.append("audioPosMs=").append(audioPosMs)
                 .append(" songTimeMs=").append(songTimeMs)
                 .append(" driftMs=").append(driftMs)
+                .append(" kalmanR=")
+            appendFixed6(telemetrySb, kalmanClock.estimatedDriftRate)
+            telemetrySb.append(" outliers=").append(kalmanClock.rejectedOutliersCount)
                 .append(" backwardEventsCount=").append(backwardEventsCount)
             if (rawJump) {
                 telemetrySb.append(" rawJumpMs=").append(rawPosMs - lastRawAudioPosMs)
             }
             Log.d(CLOCK_TAG, telemetrySb.toString())
+        }
+    }
+
+    private fun appendFixed6(sb: StringBuilder, value: Float) {
+        val scaled = (value * 1_000_000f).toLong()
+        val whole = scaled / 1_000_000L
+        val frac = abs(scaled % 1_000_000L)
+        sb.append(whole).append('.')
+        var div = 100_000L
+        while (div > 0L) {
+            sb.append((frac / div) % 10L)
+            div /= 10L
         }
     }
 
@@ -493,8 +558,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             isPrepared = false
             hasCompleted = false
             pendingStartAfterPrepare = false
-            smoothTimeSec = 0f
-            lastPollNanos = 0L
+            resetClockState(0f)
         }
     }
 

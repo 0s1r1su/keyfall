@@ -18,6 +18,24 @@ enum class PlaylistPlayOrder(val label: String) {
     SHUFFLE("Перемешать"),
 }
 
+enum class GameplayModifier(
+    val shortLabel: String,
+    val title: String,
+    val subtitle: String,
+    val scoreBonusPct: Int,
+) {
+    SHIELD("🛡 Щит", "Щит комбо", "Прощает 1 ошибку без потери комбо", 0),
+    FADE_IN("🌫 Туман", "Туман", "Плитки проявляются ближе к центру", 15),
+    MIRROR("🪞 Зеркало", "Зеркало", "Зеркальный разворот 4 дорожек", 0),
+    SNIPER("🎯 Снайпер", "Снайпер", "Узкое окно тайминга для профи", 25),
+}
+
+@Immutable
+data class NormalizedDropZone(
+    val startFrac: Float,
+    val endFrac: Float,
+)
+
 /**
  * Pure-Kotlin launch descriptor for single-track or sequential playlist gameplay.
  */
@@ -32,6 +50,7 @@ data class GameLaunchConfig(
     val chillMode: Boolean = false,
     val playOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
     val shuffleSeed: Long = 0L,
+    val modifiers: Set<GameplayModifier> = emptySet(),
 ) {
     init {
         require(tracks.isNotEmpty()) { "GameLaunchConfig requires at least one track" }
@@ -39,6 +58,8 @@ data class GameLaunchConfig(
 
     val isPlaylist: Boolean get() = playlistId != null
     val primaryTrack: Track get() = tracks.first()
+    val modifierScoreBonusPct: Int get() = modifiers.sumOf { it.scoreBonusPct }
+    val modifierScoreScale: Float get() = 1f + (modifierScoreBonusPct / 100f)
 }
 
 /**

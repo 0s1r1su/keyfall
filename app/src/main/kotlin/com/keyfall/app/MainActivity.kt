@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
                             onToggleTheme = vm::toggleTheme,
                             onCycleQuickGameTheme = vm::cycleQuickGameTheme,
                             onSetGameTheme = vm::setGameTheme,
+                            onToggleProMl = vm::toggleProMlAnalysis,
                             onPlayHolidayBells = vm::playLobbyHolidayBells,
                             onTogglePreview = vm::togglePreview,
                             onSelectTrack = { track, speed, startEndless, chill ->
@@ -129,6 +130,15 @@ class MainActivity : ComponentActivity() {
                                     startSpeed = speed,
                                     startInEndless = startEndless,
                                     chillMode = chill,
+                                )
+                            },
+                            onSelectTrackWithDifficulty = { track, speed, startEndless, chill, difficulty ->
+                                vm.launchTrack(
+                                    track = track,
+                                    startSpeed = speed,
+                                    startInEndless = startEndless,
+                                    chillMode = chill,
+                                    selectedDifficulty = difficulty,
                                 )
                             },
                             onCreatePlaylist = vm::createPlaylist,
@@ -140,6 +150,25 @@ class MainActivity : ComponentActivity() {
                                     startSpeed = speed,
                                     chillMode = chill,
                                     playOrder = order,
+                                )
+                            },
+                            onSelectTrackWithModifiers = { track, speed, startEndless, chill, difficulty, modifiers ->
+                                vm.launchTrack(
+                                    track = track,
+                                    startSpeed = speed,
+                                    startInEndless = startEndless,
+                                    chillMode = chill,
+                                    selectedDifficulty = difficulty,
+                                    modifiers = modifiers,
+                                )
+                            },
+                            onLaunchPlaylistWithModifiers = { playlist, speed, chill, order, modifiers ->
+                                vm.launchPlaylist(
+                                    playlist = playlist,
+                                    startSpeed = speed,
+                                    chillMode = chill,
+                                    playOrder = order,
+                                    modifiers = modifiers,
                                 )
                             },
                             onOpenUpdate = { info ->

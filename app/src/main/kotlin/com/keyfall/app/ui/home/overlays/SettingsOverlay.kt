@@ -44,6 +44,9 @@ fun SettingsOverlay(
     onToggleHaptics: () -> Unit,
     onOpenBluetoothCalibration: () -> Unit,
     onDismiss: () -> Unit,
+    proMlEnabled: Boolean = true,
+    activeOutputProfileLabel: String? = null,
+    onToggleProMl: () -> Unit = {},
 ) {
     val colors = KeyfallTheme.colors
 
@@ -150,7 +153,7 @@ fun SettingsOverlay(
                 if (gameTheme == GameTheme.ALBUM_ADAPTIVE) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Использует размытую обложку из ID3-тегов и палитру альбома (если обложки нет — Неон).",
+                        text = "Мягкое атмосферное свечение и акценты в цветах обложки без растягивания фона.",
                         fontSize = 11.sp,
                         color = colors.textMuted,
                         lineHeight = 15.sp,
@@ -186,14 +189,28 @@ fun SettingsOverlay(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
+                SettingsSwitchRow(
+                    title = "Pro-анализ (нейросеть)",
+                    subtitle = "Умное распознавание живого ритма и сложных треков",
+                    active = proMlEnabled,
+                    stateLabel = if (proMlEnabled) "Вкл" else "Выкл",
+                    onClick = onToggleProMl,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
                 val btLabel = when {
                     audioOffsetMs > 0 -> "+${audioOffsetMs} мс"
                     audioOffsetMs < 0 -> "${audioOffsetMs} мс"
                     else -> "0 мс"
                 }
+                val btSubtitle = if (!activeOutputProfileLabel.isNullOrBlank()) {
+                    "$activeOutputProfileLabel · Калибровка аудиосинхронизации"
+                } else {
+                    "Калибровка аудиосинхронизации"
+                }
                 SettingsSwitchRow(
                     title = "Задержка Bluetooth",
-                    subtitle = "Калибровка аудиосинхронизации",
+                    subtitle = btSubtitle,
                     active = audioOffsetMs != 0,
                     stateLabel = btLabel,
                     onClick = onOpenBluetoothCalibration,

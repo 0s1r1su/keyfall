@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
 import com.keyfall.app.game.PlaylistPlayOrder
 import com.keyfall.app.game.SpeedProgression
+import com.keyfall.app.mir.GripMode
 import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.currentDefaultGameTheme
 
@@ -57,6 +58,11 @@ enum class TrackRank(val label: String, val order: Int) {
 }
 
 class ScoreRepository(context: Context) {
+    companion object {
+        const val MIN_AUDIO_OFFSET_MS = -150
+        const val MAX_AUDIO_OFFSET_MS = 280
+    }
+
     private val prefs: SharedPreferences =
         context.getSharedPreferences("keyfall_prefs", Context.MODE_PRIVATE)
 
@@ -129,6 +135,35 @@ class ScoreRepository(context: Context) {
 
     fun setAudioOffsetMs(offsetMs: Int) {
         prefs.edit().putInt("audio_offset_ms", offsetMs.coerceIn(-150, 150)).apply()
+    }
+
+    fun getAudioOffsetMsForProfile(profileName: String, defaultMs: Int = 0): Int {
+        val key = "audio_offset_profile_$profileName"
+        return if (prefs.contains(key)) {
+            prefs.getInt(key, defaultMs).coerceIn(MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS)
+        } else {
+            defaultMs.coerceIn(MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS)
+        }
+    }
+
+    fun setAudioOffsetMsForProfile(profileName: String, offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS)
+        prefs.edit().putInt("audio_offset_profile_$profileName", clamped).apply()
+    }
+
+    fun getGripMode(): GripMode {
+        val saved = prefs.getString("grip_mode", null)
+        return GripMode.entries.firstOrNull { it.name == saved } ?: GripMode.TWO_THUMB
+    }
+
+    fun setGripMode(mode: GripMode) {
+        prefs.edit().putString("grip_mode", mode.name).apply()
+    }
+
+    fun isProMlAnalysisEnabled(): Boolean = prefs.getBoolean("pro_ml_enabled", true)
+
+    fun setProMlAnalysisEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("pro_ml_enabled", enabled).apply()
     }
 
     fun isTrackCompleted(trackId: String): Boolean =

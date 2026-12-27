@@ -41,6 +41,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -56,6 +57,7 @@ import com.keyfall.app.data.CompletionAndSpeedPolicy
 import com.keyfall.app.data.CustomPlaylist
 import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.Difficulty
+import com.keyfall.app.game.GameplayModifier
 import com.keyfall.app.game.PlaylistPlayOrder
 import com.keyfall.app.game.Snowflake
 import com.keyfall.app.game.SpeedProgression
@@ -94,14 +96,18 @@ fun HomeScreen(
     onToggleTheme: () -> Unit,
     onCycleQuickGameTheme: () -> Unit = {},
     onSetGameTheme: (GameTheme) -> Unit = {},
+    onToggleProMl: () -> Unit = {},
     onPlayHolidayBells: () -> Unit = {},
     onTogglePreview: (Track) -> Unit,
     onSelectTrack: (Track, Float, startInEndless: Boolean, chillMode: Boolean) -> Unit,
+    onSelectTrackWithDifficulty: ((Track, Float, startInEndless: Boolean, chillMode: Boolean, difficulty: Difficulty) -> Unit)? = null,
     onCreatePlaylist: (name: String, trackIds: List<String>) -> Unit = { _, _ -> },
     onUpdatePlaylist: (CustomPlaylist) -> Unit = {},
     onDeletePlaylist: (String) -> Unit = {},
     onLaunchPlaylist: (CustomPlaylist, Float, chillMode: Boolean, playOrder: PlaylistPlayOrder) -> Unit = { _, _, _, _ -> },
     onOpenUpdate: (AppUpdateInfo) -> Unit = {},
+    onSelectTrackWithModifiers: ((Track, Float, startInEndless: Boolean, chillMode: Boolean, difficulty: Difficulty, modifiers: Set<GameplayModifier>) -> Unit)? = null,
+    onLaunchPlaylistWithModifiers: ((CustomPlaylist, Float, chillMode: Boolean, playOrder: PlaylistPlayOrder, modifiers: Set<GameplayModifier>) -> Unit)? = null,
 ) {
     val colors = KeyfallTheme.colors
     val isHoliday = uiState.gameTheme == GameTheme.WINTER_HOLIDAY
@@ -112,6 +118,7 @@ fun HomeScreen(
     var showPlaylistEditor by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<CustomPlaylist?>(null) }
     var editorSessionKey by remember { mutableIntStateOf(0) }
+    var selectedModifiers by remember { mutableStateOf<Set<GameplayModifier>>(emptySet()) }
 
     val customTracks = remember(uiState.tracks) { uiState.tracks.filter { it.isCustomAudio } }
     val holidayTracks = remember(uiState.tracks) { uiState.tracks.filter { it.isHoliday } }
@@ -321,6 +328,11 @@ fun HomeScreen(
                     color = colors.textLight,
                 )
                 if (uiState.audioOffsetMs != 0) {
+                    val profileTag = if (uiState.activeOutputProfile.name.startsWith("BLUETOOTH")) {
+                        "BT"
+                    } else {
+                        uiState.activeOutputProfile.label
+                    }
                     Surface(
                         onClick = { showOffsetDialog = true },
                         shape = RoundedCornerShape(999.dp),
@@ -328,7 +340,7 @@ fun HomeScreen(
                         border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.45f)),
                     ) {
                         Text(
-                            text = if (uiState.audioOffsetMs > 0) "BT +${uiState.audioOffsetMs}мс" else "BT ${uiState.audioOffsetMs}мс",
+                            text = if (uiState.audioOffsetMs > 0) "$profileTag +${uiState.audioOffsetMs}мс" else "$profileTag ${uiState.audioOffsetMs}мс",
                             style = TextStyle(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -472,7 +484,11 @@ fun HomeScreen(
                 contentPadding = PaddingValues(bottom = 32.dp),
             ) {
                 if (uiState.playlists.isNotEmpty()) {
-                    items(uiState.playlists, key = { "playlist_${it.id}" }) { playlist ->
+                    items(
+                        items = uiState.playlists,
+                        key = { "playlist_${it.id}" },
+                        contentType = { "playlist" },
+                    ) { playlist ->
                         val resolvedTracks = remember(playlist.trackIds, customTracksById) {
                             playlist.trackIds.mapNotNull { customTracksById[it] }
                         }
@@ -505,7 +521,7 @@ fun HomeScreen(
                 }
 
                 if (customTracks.isNotEmpty()) {
-                    item(key = "custom_tracks_divider") {
+                    item(key = "custom_tracks_divider", contentType = "divider") {
                         Text(
                             text = "МОИ АУДИОТРЕКИ (${customTracks.size})",
                             fontSize = 10.sp,
@@ -515,7 +531,11 @@ fun HomeScreen(
                             modifier = Modifier.padding(top = 6.dp),
                         )
                     }
-                    items(customTracks, key = { it.id }) { track ->
+                    items(
+                        items = customTracks,
+                        key = { it.id },
+                        contentType = { "track_custom" },
+                    ) { track ->
                         val best = uiState.bestScores[track.id] ?: 0
                         val rank = uiState.bestRanks[track.id] ?: TrackRank.NONE
                         val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
@@ -545,7 +565,7 @@ fun HomeScreen(
                 }
 
                 if (holidayTracks.isNotEmpty()) {
-                    item(key = "holiday_tracks_divider") {
+                    item(key = "holiday_tracks_divider", contentType = "divider") {
                         Text(
                             text = "НОВОГОДНИЕ ❄️ (${holidayTracks.size})",
                             fontSize = 10.sp,
@@ -555,7 +575,11 @@ fun HomeScreen(
                             modifier = Modifier.padding(top = 6.dp),
                         )
                     }
-                    items(holidayTracks, key = { it.id }) { track ->
+                    items(
+                        items = holidayTracks,
+                        key = { it.id },
+                        contentType = { "track" },
+                    ) { track ->
                         val best = uiState.bestScores[track.id] ?: 0
                         val rank = uiState.bestRanks[track.id] ?: TrackRank.NONE
                         val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
@@ -584,7 +608,7 @@ fun HomeScreen(
                     }
                 }
 
-                item(key = "classic_tracks_divider") {
+                item(key = "classic_tracks_divider", contentType = "divider") {
                     Text(
                         text = "КЛАССИКА И ХИТЫ (${regularTracks.size})",
                         fontSize = 10.sp,
@@ -595,7 +619,11 @@ fun HomeScreen(
                     )
                 }
 
-                items(regularTracks, key = { it.id }) { track ->
+                items(
+                    items = regularTracks,
+                    key = { it.id },
+                    contentType = { "track" },
+                ) { track ->
                     val best = uiState.bestScores[track.id] ?: 0
                     val rank = uiState.bestRanks[track.id] ?: TrackRank.NONE
                     val isCompleted = CompletionAndSpeedPolicy.isSpeedSelectionUnlocked(
@@ -646,6 +674,9 @@ fun HomeScreen(
                     showOffsetDialog = true
                 },
                 onDismiss = { showSettingsDialog = false },
+                proMlEnabled = uiState.proMlEnabled,
+                activeOutputProfileLabel = uiState.activeOutputProfile.label,
+                onToggleProMl = onToggleProMl,
             )
         }
 
@@ -661,6 +692,8 @@ fun HomeScreen(
                     showImportDialog = false
                     onRequestImportAudio(difficulty)
                 },
+                proMlEnabled = uiState.proMlEnabled,
+                onToggleProMl = onToggleProMl,
             )
         }
 
@@ -675,6 +708,7 @@ fun HomeScreen(
                 onChangeOffset = onChangeAudioOffset,
                 onPlayTick = onPlayCalibrationTick,
                 onDismiss = { showOffsetDialog = false },
+                activeOutputProfile = uiState.activeOutputProfile,
             )
         }
 
@@ -722,6 +756,8 @@ fun HomeScreen(
                         isPlaylist = target is SpeedPickerTarget.PlaylistTarget,
                         isCompleted = isCompleted,
                         isEndlessTrack = target is SpeedPickerTarget.TrackTarget && target.track.isEndless,
+                        isCustomAudio = target is SpeedPickerTarget.TrackTarget && target.track.isCustomAudio,
+                        initialDifficulty = if (target is SpeedPickerTarget.TrackTarget) target.track.difficulty else Difficulty.MEDIUM,
                         initialSpeed = initialSpeed,
                         initialPlayOrder = uiState.playlistPlayOrder,
                         onDismiss = { speedPickerTarget = null },
@@ -732,6 +768,64 @@ fun HomeScreen(
                                     onSelectTrack(target.track, chosenSpeed, startEndless, chillMode)
                                 is SpeedPickerTarget.PlaylistTarget ->
                                     onLaunchPlaylist(target.playlist, chosenSpeed, chillMode, playOrder)
+                            }
+                        },
+                        onStartWithDifficulty = { chosenSpeed, startEndless, chillMode, playOrder, difficulty ->
+                            speedPickerTarget = null
+                            when (target) {
+                                is SpeedPickerTarget.TrackTarget -> {
+                                    if (onSelectTrackWithDifficulty != null) {
+                                        onSelectTrackWithDifficulty(target.track, chosenSpeed, startEndless, chillMode, difficulty)
+                                    } else {
+                                        onSelectTrack(target.track, chosenSpeed, startEndless, chillMode)
+                                    }
+                                }
+                                is SpeedPickerTarget.PlaylistTarget ->
+                                    onLaunchPlaylist(target.playlist, chosenSpeed, chillMode, playOrder)
+                            }
+                        },
+                        initialModifiers = selectedModifiers,
+                        onModifiersChanged = { selectedModifiers = it },
+                        onStartWithModifiers = { chosenSpeed, startEndless, chillMode, playOrder, difficulty, modifiers ->
+                            speedPickerTarget = null
+                            selectedModifiers = modifiers
+                            when (target) {
+                                is SpeedPickerTarget.TrackTarget -> {
+                                    when {
+                                        onSelectTrackWithModifiers != null ->
+                                            onSelectTrackWithModifiers(
+                                                target.track,
+                                                chosenSpeed,
+                                                startEndless,
+                                                chillMode,
+                                                difficulty,
+                                                modifiers,
+                                            )
+                                        onSelectTrackWithDifficulty != null ->
+                                            onSelectTrackWithDifficulty(
+                                                target.track,
+                                                chosenSpeed,
+                                                startEndless,
+                                                chillMode,
+                                                difficulty,
+                                            )
+                                        else ->
+                                            onSelectTrack(target.track, chosenSpeed, startEndless, chillMode)
+                                    }
+                                }
+                                is SpeedPickerTarget.PlaylistTarget -> {
+                                    if (onLaunchPlaylistWithModifiers != null) {
+                                        onLaunchPlaylistWithModifiers(
+                                            target.playlist,
+                                            chosenSpeed,
+                                            chillMode,
+                                            playOrder,
+                                            modifiers,
+                                        )
+                                    } else {
+                                        onLaunchPlaylist(target.playlist, chosenSpeed, chillMode, playOrder)
+                                    }
+                                }
                             }
                         },
                     )
@@ -807,13 +901,17 @@ private fun DismissibleErrorBanner(
     }
 }
 
+private val PIANO_LOGO_HEIGHTS = floatArrayOf(0.50f, 0.72f, 0.60f, 0.42f)
+private val SANTA_HAT_COLOR = Color(0xFFE11D48)
+
 @Composable
 private fun PianoLogoMark(
     isHoliday: Boolean = false,
     onClick: () -> Unit = {},
 ) {
     val colors = KeyfallTheme.colors
-    Canvas(
+    val hatPath = remember { Path() }
+    Spacer(
         modifier = Modifier
             .size(width = 52.dp, height = 38.dp)
             .clickable(
@@ -821,49 +919,57 @@ private fun PianoLogoMark(
                 indication = null,
                 onClick = onClick,
             )
-    ) {
-        val gap = 4.dp.toPx()
-        val keyW = (size.width - gap * 3 - 6.dp.toPx()) / 4f
-        val heights = listOf(0.50f, 0.72f, 0.60f, 0.42f)
-        heights.forEachIndexed { idx, frac ->
-            val h = size.height * frac
-            val color = if (idx == 1) colors.accent else colors.textPrimary
-            drawRoundRect(
-                color = color,
-                topLeft = Offset(idx * (keyW + gap), size.height - h),
-                size = Size(keyW, h),
-                cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-            )
-        }
-        if (isHoliday) {
-            // Tall crimson Santa cap with white fur brim and drooping right pom-pom
-            val brimY = size.height * 0.28f
-            val hatLeft = keyW + gap - 3.dp.toPx()
-            val hatRight = hatLeft + keyW * 1.75f
-            val hatPeakX = hatLeft + (hatRight - hatLeft) * 0.55f
-            val hatPeakY = 1.5.dp.toPx()
-            val pomX = hatRight + 5.5.dp.toPx()
-            val pomY = 7.5.dp.toPx()
-            val hatPath = Path().apply {
-                moveTo(hatLeft, brimY)
-                quadraticTo(hatPeakX - 2.dp.toPx(), hatPeakY, pomX, pomY)
-                lineTo(hatRight, brimY)
-                close()
+            .drawWithCache {
+                val gap = 4.dp.toPx()
+                val keyW = (size.width - gap * 3 - 6.dp.toPx()) / 4f
+                val keyCorner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                val brimCorner = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                val brimY = size.height * 0.28f
+                val hatLeft = keyW + gap - 3.dp.toPx()
+                val hatRight = hatLeft + keyW * 1.75f
+                val hatPeakX = hatLeft + (hatRight - hatLeft) * 0.55f
+                val hatPeakY = 1.5.dp.toPx()
+                val pomX = hatRight + 5.5.dp.toPx()
+                val pomY = 7.5.dp.toPx()
+                val brimTopLeft = Offset(hatLeft - 2.dp.toPx(), brimY - 2.5.dp.toPx())
+                val brimSize = Size((hatRight - hatLeft) + 4.dp.toPx(), 5.5.dp.toPx())
+                val pomCenter = Offset(pomX, pomY)
+                val pomRadius = 3.8.dp.toPx()
+                if (isHoliday) {
+                    hatPath.rewind()
+                    hatPath.moveTo(hatLeft, brimY)
+                    hatPath.quadraticTo(hatPeakX - 2.dp.toPx(), hatPeakY, pomX, pomY)
+                    hatPath.lineTo(hatRight, brimY)
+                    hatPath.close()
+                }
+                onDrawBehind {
+                    for (idx in PIANO_LOGO_HEIGHTS.indices) {
+                        val h = size.height * PIANO_LOGO_HEIGHTS[idx]
+                        val color = if (idx == 1) colors.accent else colors.textPrimary
+                        drawRoundRect(
+                            color = color,
+                            topLeft = Offset(idx * (keyW + gap), size.height - h),
+                            size = Size(keyW, h),
+                            cornerRadius = keyCorner,
+                        )
+                    }
+                    if (isHoliday) {
+                        drawPath(path = hatPath, color = SANTA_HAT_COLOR)
+                        drawRoundRect(
+                            color = Color.White,
+                            topLeft = brimTopLeft,
+                            size = brimSize,
+                            cornerRadius = brimCorner,
+                        )
+                        drawCircle(
+                            color = Color.White,
+                            radius = pomRadius,
+                            center = pomCenter,
+                        )
+                    }
+                }
             }
-            drawPath(path = hatPath, color = Color(0xFFE11D48))
-            drawRoundRect(
-                color = Color.White,
-                topLeft = Offset(hatLeft - 2.dp.toPx(), brimY - 2.5.dp.toPx()),
-                size = Size((hatRight - hatLeft) + 4.dp.toPx(), 5.5.dp.toPx()),
-                cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
-            )
-            drawCircle(
-                color = Color.White,
-                radius = 3.8.dp.toPx(),
-                center = Offset(pomX, pomY),
-            )
-        }
-    }
+    )
 }
 
 @Composable

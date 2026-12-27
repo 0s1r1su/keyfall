@@ -20,6 +20,19 @@ class SynthChartFeeder(
     private var synthEvents: List<SynthChartEvent> = emptyList()
     private var synthEventCursor = 0
     private var endlessLaneBalancer = ChartGenerator.LaneBalancer()
+    var mirrorLanes: Boolean = false
+
+    private fun mirrorLane(lane: Int): Int {
+        val clamped = lane.coerceIn(0, GameEngine.LANE_COUNT - 1)
+        return if (mirrorLanes) (GameEngine.LANE_COUNT - 1) - clamped else clamped
+    }
+
+    private fun mirrorHoldPath(path: List<HoldNode>): List<HoldNode> =
+        if (mirrorLanes && path.isNotEmpty()) {
+            path.map { node -> node.copy(lane = mirrorLane(node.lane)) }
+        } else {
+            path
+        }
 
     fun setTrack(newTrack: Track) {
         track = newTrack
@@ -93,14 +106,14 @@ class SynthChartFeeder(
         val actualBottomY = bottomY - event.preGapY
         val tile = Tile(
             id = nextTileId(),
-            lane = event.lane.coerceIn(0, GameEngine.LANE_COUNT - 1),
+            lane = mirrorLane(event.lane),
             topY = actualBottomY - event.height,
             height = event.height,
             midiNote = event.midiNote,
             isLong = event.isLong,
             isStartTile = false,
             isChord = event.isChord,
-            holdPath = if (event.isLong) event.holdPath else emptyList(),
+            holdPath = if (event.isLong) mirrorHoldPath(event.holdPath) else emptyList(),
             countsTowardProgress = event.countsTowardMelodyProgress,
             isGold = event.isGold,
         )
@@ -110,7 +123,7 @@ class SynthChartFeeder(
             tiles.add(
                 Tile(
                     id = nextTileId(),
-                    lane = event.chordLane.coerceIn(0, GameEngine.LANE_COUNT - 1),
+                    lane = mirrorLane(event.chordLane),
                     topY = actualBottomY - event.height,
                     height = event.height,
                     midiNote = event.chordMidiNote,
@@ -130,7 +143,7 @@ class SynthChartFeeder(
                 tiles.add(
                     Tile(
                         id = nextTileId(),
-                        lane = acc.lane.coerceIn(0, GameEngine.LANE_COUNT - 1),
+                        lane = mirrorLane(acc.lane),
                         topY = accTopY,
                         height = acc.height,
                         midiNote = acc.midiNote,
@@ -265,6 +278,19 @@ class AudioChartFeeder(
     private var track: Track,
 ) : ChartFeeder {
     private var nextTimedBeatIndex = 0
+    var mirrorLanes: Boolean = false
+
+    private fun mirrorLane(lane: Int): Int {
+        val clamped = lane.coerceIn(0, GameEngine.LANE_COUNT - 1)
+        return if (mirrorLanes) (GameEngine.LANE_COUNT - 1) - clamped else clamped
+    }
+
+    private fun mirrorHoldPath(path: List<HoldNode>): List<HoldNode> =
+        if (mirrorLanes && path.isNotEmpty()) {
+            path.map { node -> node.copy(lane = mirrorLane(node.lane)) }
+        } else {
+            path
+        }
 
     fun setTrack(newTrack: Track) {
         track = newTrack
@@ -360,7 +386,7 @@ class AudioChartFeeder(
                 GameEngine.BASE_TILE_HEIGHT
             }
             val bottomY = GameEngine.HIT_ZONE_Y - (note.timeSec - effectiveClockSec) * visualSpeed
-            val primaryLane = note.lane.coerceIn(0, GameEngine.LANE_COUNT - 1)
+            val primaryLane = mirrorLane(note.lane)
             val countsPrimary = !note.isAccompaniment
 
             if (note.isChord && !note.isLong && note.chordLane in 0 until GameEngine.LANE_COUNT) {
@@ -382,7 +408,7 @@ class AudioChartFeeder(
                 tiles.add(
                     Tile(
                         id = nextTileId(),
-                        lane = note.chordLane.coerceIn(0, GameEngine.LANE_COUNT - 1),
+                        lane = mirrorLane(note.chordLane),
                         topY = bottomY - height,
                         height = height,
                         midiNote = 67,
@@ -406,7 +432,7 @@ class AudioChartFeeder(
                         isChord = false,
                         beatTimeSec = note.timeSec,
                         beatDurationSec = if (note.isLong) note.durationSec else 0f,
-                        holdPath = if (note.isLong) note.holdPath else emptyList(),
+                        holdPath = if (note.isLong) mirrorHoldPath(note.holdPath) else emptyList(),
                         countsTowardProgress = countsPrimary,
                         isGold = note.isGold && !note.isAccompaniment,
                     )

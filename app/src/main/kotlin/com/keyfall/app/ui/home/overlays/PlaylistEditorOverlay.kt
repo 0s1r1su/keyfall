@@ -15,6 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -54,9 +57,10 @@ fun PlaylistEditorOverlay(
     var name by remember { mutableStateOf(existingPlaylist?.name ?: "") }
     var selectedIds by remember {
         mutableStateOf(
-            (existingPlaylist?.trackIds ?: emptyList()).filter { it in validIds }
+            (existingPlaylist?.trackIds ?: emptyList()).filter { it in validIds }.distinct()
         )
     }
+    val selectedIdSet = remember(selectedIds) { selectedIds.toHashSet() }
     val customTracksById = remember(customTracks) { customTracks.associateBy { it.id } }
     val canSave = name.isNotBlank() && selectedIds.isNotEmpty()
 
@@ -155,15 +159,18 @@ fun PlaylistEditorOverlay(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        Column(
+                        LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 165.dp)
-                                .verticalScroll(rememberScrollState()),
+                                .heightIn(max = 165.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            selectedIds.forEachIndexed { idx, trackId ->
-                                val tr = customTracksById[trackId] ?: return@forEachIndexed
+                            itemsIndexed(
+                                items = selectedIds,
+                                key = { _, trackId -> "sel_$trackId" },
+                                contentType = { _, _ -> "selected_track" },
+                            ) { idx, trackId ->
+                                val tr = customTracksById[trackId] ?: return@itemsIndexed
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
                                     color = colors.accentSoft.copy(alpha = 0.65f),
@@ -258,15 +265,18 @@ fun PlaylistEditorOverlay(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    Column(
+                    LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 175.dp)
-                            .verticalScroll(rememberScrollState()),
+                            .heightIn(max = 175.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        customTracks.forEach { track ->
-                            val isSelected = track.id in selectedIds
+                        items(
+                            items = customTracks,
+                            key = { "avail_${it.id}" },
+                            contentType = { "available_track" },
+                        ) { track ->
+                            val isSelected = track.id in selectedIdSet
                             Surface(
                                 onClick = {
                                     selectedIds = if (isSelected) {

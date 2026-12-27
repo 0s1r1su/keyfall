@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import com.keyfall.app.data.TrackRank
+import kotlin.math.roundToInt
 
 /**
  * Owns gameplay scoring, combo, multiplier, Fever status, hit accuracy, and rank calculation.
@@ -38,6 +39,9 @@ class ScoreKeeper {
     var goldHits by mutableIntStateOf(0)
         private set
 
+    var dropRushHits by mutableIntStateOf(0)
+        private set
+
     var primaryHitCount: Int = 0
         private set
 
@@ -70,6 +74,9 @@ class ScoreKeeper {
             else -> 1
         }
 
+    fun effectiveMultiplier(isDropRush: Boolean): Int =
+        multiplier + (if (isDropRush) 1 else 0)
+
     val isFever: Boolean
         get() = multiplier >= 3
 
@@ -85,6 +92,7 @@ class ScoreKeeper {
         missCount = 0
         feverCharge = 0
         goldHits = 0
+        dropRushHits = 0
         primaryHitCount = 0
         lastTapEnteredFever = false
         _hitOffsetsMs.clear()
@@ -101,11 +109,18 @@ class ScoreKeeper {
         countsTowardProgress: Boolean,
         isGold: Boolean = false,
         hitOffsetMs: Float? = null,
+        isDropRush: Boolean = false,
+        scoreScale: Float = 1f,
     ): Int {
         val wasFever = isFever
         combo++
         totalHits++
-        feverCharge += if (isGold) 2 else 1
+        feverCharge += when {
+            isDropRush && isGold -> 3
+            isDropRush || isGold -> 2
+            else -> 1
+        }
+        if (isDropRush) dropRushHits++
         if (isGold) goldHits++
         if (countsTowardProgress) {
             primaryHitCount++
@@ -129,7 +144,8 @@ class ScoreKeeper {
         lastTapEnteredFever = !wasFever && isFever
         val basePoints = if (isPerfect) 2 else 1
         val goldMultiplier = if (isGold) 2 else 1
-        val earned = basePoints * multiplier * goldMultiplier
+        val rawPoints = basePoints * effectiveMultiplier(isDropRush) * goldMultiplier
+        val earned = (rawPoints * scoreScale).roundToInt().coerceAtLeast(1)
         score += earned
         return earned
     }
@@ -148,14 +164,24 @@ class ScoreKeeper {
         lastTapEnteredFever = false
     }
 
-    fun addHoldTickBonus(isGold: Boolean = false): Int {
-        val pts = multiplier * (if (isGold) 2 else 1)
+    fun addHoldTickBonus(
+        isGold: Boolean = false,
+        isDropRush: Boolean = false,
+        scoreScale: Float = 1f,
+    ): Int {
+        val rawPoints = effectiveMultiplier(isDropRush) * (if (isGold) 2 else 1)
+        val pts = (rawPoints * scoreScale).roundToInt().coerceAtLeast(1)
         score += pts
         return pts
     }
 
-    fun addHoldCompletionBonus(isGold: Boolean = false): Int {
-        val pts = 2 * multiplier * (if (isGold) 2 else 1)
+    fun addHoldCompletionBonus(
+        isGold: Boolean = false,
+        isDropRush: Boolean = false,
+        scoreScale: Float = 1f,
+    ): Int {
+        val rawPoints = 2 * effectiveMultiplier(isDropRush) * (if (isGold) 2 else 1)
+        val pts = (rawPoints * scoreScale).roundToInt().coerceAtLeast(1)
         score += pts
         return pts
     }

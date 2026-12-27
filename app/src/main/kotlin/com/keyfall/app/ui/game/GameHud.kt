@@ -28,7 +28,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GamePhase
+import com.keyfall.app.game.GameplayModifier
 import com.keyfall.app.ui.theme.KeyfallTheme
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -83,14 +88,36 @@ fun GameTopHud(
                     modifier = Modifier
                         .weight(1f)
                         .height(5.dp)
-                        .background(colors.hairline.copy(alpha = 0.85f), RoundedCornerShape(999.dp))
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.hairline.copy(alpha = 0.85f))
+                        .drawBehind {
+                            val zones = engine.dropZones
+                            if (zones.isNotEmpty()) {
+                                val w = size.width
+                                val h = size.height
+                                val glowColor = colors.gold.copy(alpha = 0.42f)
+                                for (i in zones.indices) {
+                                    val z = zones[i]
+                                    val startX = z.startFrac.coerceIn(0f, 1f) * w
+                                    val endX = z.endFrac.coerceIn(0f, 1f) * w
+                                    val segW = (endX - startX).coerceAtLeast(0f)
+                                    if (segW > 0.5f) {
+                                        drawRect(
+                                            color = glowColor,
+                                            topLeft = Offset(startX, 0f),
+                                            size = Size(segW, h),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth((progressPct / 100f).coerceIn(0f, 1f))
                             .height(5.dp)
                             .background(
-                                color = if (engine.multiplier >= 4) colors.gold else colors.accent,
+                                color = if (engine.isDropRush || engine.multiplier >= 4) colors.gold else colors.accent,
                                 shape = RoundedCornerShape(999.dp),
                             )
                     )
@@ -107,15 +134,36 @@ fun GameTopHud(
             }
         }
 
-        if (engine.isPlaylistMode || engine.chillMode) {
+        val activeMods = engine.activeModifiers
+        val modIcons = remember(activeMods) {
+            buildString {
+                if (GameplayModifier.FADE_IN in activeMods) append("🌫")
+                if (GameplayModifier.MIRROR in activeMods) {
+                    if (isNotEmpty()) append(' ')
+                    append("🪞")
+                }
+                if (GameplayModifier.SNIPER in activeMods) {
+                    if (isNotEmpty()) append(' ')
+                    append("🎯")
+                }
+            }
+        }
+        val showStatusRow = engine.isPlaylistMode ||
+            engine.chillMode ||
+            engine.shieldCharges > 0 ||
+            engine.isDropRush ||
+            modIcons.isNotEmpty()
+        if (showStatusRow) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (engine.isPlaylistMode) {
                     Surface(
+                        modifier = Modifier.weight(1f, fill = false),
                         shape = RoundedCornerShape(999.dp),
                         color = colors.card.copy(alpha = 0.90f),
                         border = BorderStroke(1.dp, if (engine.isMarathonMode) colors.gold.copy(alpha = 0.5f) else colors.hairline),
@@ -148,7 +196,57 @@ fun GameTopHud(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.8.sp,
                             color = colors.ok,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                if (engine.shieldCharges > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.accentSoft.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                    ) {
+                        Text(
+                            text = "🛡 ЩИТ",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp,
+                            color = colors.accent,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                if (engine.isDropRush) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.goldSoft.copy(alpha = 0.96f),
+                        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.65f)),
+                    ) {
+                        Text(
+                            text = "🔥 DROP RUSH",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Black,
+                            letterSpacing = 0.6.sp,
+                            color = colors.gold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                if (modIcons.isNotEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.card.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, colors.hairline),
+                    ) {
+                        Text(
+                            text = modIcons,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
                 }
@@ -188,8 +286,9 @@ fun GameTopHud(
                         letterSpacing = (-1).sp,
                     ),
                 )
-                if (engine.combo >= 2) {
+                if (engine.combo >= 2 || engine.isDropRush) {
                     val (bg, fg) = when {
+                        engine.isDropRush -> colors.goldSoft to colors.gold
                         engine.isFever -> colors.goldSoft to colors.gold
                         engine.multiplier >= 2 -> colors.accentSoft to colors.accent
                         else -> colors.surface to colors.textMuted
@@ -197,12 +296,18 @@ fun GameTopHud(
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = bg,
-                        modifier = Modifier.scale(comboScale),
-                    ) {
-                        val comboLabel = if (engine.isFever) {
-                            "FEVER · ${engine.combo}  ×${engine.multiplier}"
+                        border = if (engine.isDropRush) {
+                            BorderStroke(1.dp, colors.gold.copy(alpha = 0.65f))
                         } else {
-                            "${engine.combo} КОМБО  ·  ×${engine.multiplier}"
+                            null
+                        },
+                        shadowElevation = if (engine.isDropRush) 4.dp else 0.dp,
+                        modifier = Modifier.scale(if (engine.isDropRush && engine.combo < 2) 1f else comboScale),
+                    ) {
+                        val comboLabel = when {
+                            engine.isDropRush -> "🔥 DROP RUSH · ${engine.combo}  ×${engine.multiplier}"
+                            engine.isFever -> "FEVER · ${engine.combo}  ×${engine.multiplier}"
+                            else -> "${engine.combo} КОМБО  ·  ×${engine.multiplier}"
                         }
                         Text(
                             text = comboLabel,
@@ -267,10 +372,15 @@ fun GameSpeedBanner(
 ) {
     val banner = engine.speedBannerText ?: return
     val colors = KeyfallTheme.colors
+    val hasStatusRow = engine.isPlaylistMode ||
+        engine.chillMode ||
+        engine.shieldCharges > 0 ||
+        engine.isDropRush ||
+        engine.activeModifiers.any { it != GameplayModifier.SHIELD }
     Surface(
         modifier = modifier
             .statusBarsPadding()
-            .padding(top = if (engine.isPlaylistMode) 158.dp else 132.dp)
+            .padding(top = if (hasStatusRow) 158.dp else 132.dp)
             .graphicsLayer {
                 val _tick = engine.frameTick
                 alpha = engine.speedBannerAlpha

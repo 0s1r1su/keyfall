@@ -36,6 +36,8 @@ object HoldTracker {
         synth: PianoSynth,
         random: Random,
         onHoldPulse: (() -> Unit)? = null,
+        isDropRush: Boolean = false,
+        scoreScale: Float = 1f,
     ): Boolean {
         val newProgress = maxOf(tile.holdProgress, targetProgress.coerceIn(0f, 1f))
         val delta = (newProgress - tile.holdProgress).coerceAtLeast(0f)
@@ -50,13 +52,19 @@ object HoldTracker {
                 scoreKeeper = scoreKeeper,
                 effects = effects,
                 random = random,
+                isDropRush = isDropRush,
+                scoreScale = scoreScale,
             )
             return true
         }
 
         if (tile.holdTickAccum >= 0.25f) {
             tile.holdTickAccum -= 0.25f
-            scoreKeeper.addHoldTickBonus(isGold = tile.isGold)
+            scoreKeeper.addHoldTickBonus(
+                isGold = tile.isGold,
+                isDropRush = isDropRush,
+                scoreScale = scoreScale,
+            )
             onHoldPulse?.invoke()
             val sparkLane = tile.laneFAtProgress(tile.holdProgress)
                 .roundToInt()
@@ -81,6 +89,8 @@ object HoldTracker {
                 scoreKeeper = scoreKeeper,
                 effects = effects,
                 random = random,
+                isDropRush = isDropRush,
+                scoreScale = scoreScale,
             )
             return true
         }
@@ -95,6 +105,8 @@ object HoldTracker {
         scoreKeeper: ScoreKeeper,
         effects: EffectsSystem,
         random: Random,
+        isDropRush: Boolean = false,
+        scoreScale: Float = 1f,
     ) {
         if (tile.voiceId > 0) {
             synth.stopSustainedNote(tile.voiceId)
@@ -105,7 +117,11 @@ object HoldTracker {
         tile.offTrackSec = 0f
         tile.state = TileState.HIT
         if (fullBonus) {
-            val bonus = scoreKeeper.addHoldCompletionBonus(isGold = tile.isGold)
+            val bonus = scoreKeeper.addHoldCompletionBonus(
+                isGold = tile.isGold,
+                isDropRush = isDropRush,
+                scoreScale = scoreScale,
+            )
             val endLane = tile.laneFAtProgress(tile.holdProgress)
                 .roundToInt()
                 .coerceIn(0, GameEngine.LANE_COUNT - 1)
@@ -135,6 +151,8 @@ object HoldTracker {
         scoreKeeper: ScoreKeeper,
         effects: EffectsSystem,
         random: Random,
+        isDropRush: Boolean = false,
+        scoreScale: Float = 1f,
     ) {
         for (i in tiles.indices) {
             val tile = tiles[i]
@@ -146,6 +164,8 @@ object HoldTracker {
                     scoreKeeper = scoreKeeper,
                     effects = effects,
                     random = random,
+                    isDropRush = isDropRush,
+                    scoreScale = scoreScale,
                 )
             }
         }

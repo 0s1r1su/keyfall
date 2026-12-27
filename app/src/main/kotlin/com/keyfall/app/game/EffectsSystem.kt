@@ -69,6 +69,7 @@ class EffectsSystem {
     var fftMid: Float = 0f
     var fftHigh: Float = 0f
     var dropIntensity: Float = 0f
+    var buildupIntensity: Float = 0f
     var highwayTiltDeg: Float = 0f
     var highwayPitchDeg: Float = 0f
     private var tiltPhaseRad: Float = 0f
@@ -107,6 +108,7 @@ class EffectsSystem {
         fftMid = 0f
         fftHigh = 0f
         dropIntensity = 0f
+        buildupIntensity = 0f
         highwayTiltDeg = 0f
         highwayPitchDeg = 0f
         tiltPhaseRad = 0f

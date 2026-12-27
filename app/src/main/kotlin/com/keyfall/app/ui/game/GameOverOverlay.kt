@@ -32,11 +32,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GameOverReason
+import com.keyfall.app.game.GameplayModifier
 import com.keyfall.app.ui.theme.KeyfallTheme
 import java.util.Locale
 import kotlin.math.abs
@@ -251,6 +253,94 @@ fun GameOverOverlay(
                     }
                 }
 
+                // Drop Rush / Shield / Active Modifiers badges
+                val hasRunBadges = engine.dropRushHits > 0 || engine.shieldSavedCount > 0
+                val activeMods = engine.activeModifiers
+                if (hasRunBadges || activeMods.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    if (hasRunBadges) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (engine.dropRushHits > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = colors.goldSoft,
+                                    border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.55f)),
+                                ) {
+                                    Text(
+                                        text = "🔥 DROP RUSH: ${engine.dropRushHits}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.5.sp,
+                                        color = colors.gold,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                            if (engine.shieldSavedCount > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = colors.accentSoft,
+                                    border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                                ) {
+                                    Text(
+                                        text = "🛡 ЩИТ СПАС",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.5.sp,
+                                        color = colors.accent,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (activeMods.isNotEmpty()) {
+                        if (hasRunBadges) Spacer(modifier = Modifier.height(6.dp))
+                        val bonusPct = remember(activeMods) { activeMods.sumOf { it.scoreBonusPct } }
+                        val modSummary = remember(activeMods) {
+                            activeMods.joinToString(" · ") { modifierDisplayLabel(it) }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.surface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (bonusPct > 0) colors.gold.copy(alpha = 0.45f) else colors.hairline,
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = modSummary,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (bonusPct > 0) {
+                                    Text(
+                                        text = "+$bonusPct%",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = colors.gold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Hit Error Bar (-150 ms .. 0 .. +150 ms)
                 val offsets = engine.hitOffsetsMs
                 if (offsets.isNotEmpty()) {
@@ -444,4 +534,16 @@ private fun StatCell(label: String, value: String) {
             color = colors.textLight,
         )
     }
+}
+
+private fun modifierDisplayLabel(mod: GameplayModifier): String {
+    val first = mod.shortLabel.firstOrNull()
+    if (first != null && !first.isLetterOrDigit()) return mod.shortLabel
+    val icon = when (mod) {
+        GameplayModifier.SHIELD -> "🛡"
+        GameplayModifier.FADE_IN -> "🌫"
+        GameplayModifier.MIRROR -> "🪞"
+        GameplayModifier.SNIPER -> "🎯"
+    }
+    return "$icon ${mod.shortLabel}"
 }

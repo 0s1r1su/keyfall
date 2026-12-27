@@ -377,9 +377,10 @@ internal class SynthRenderer(
 }
 
 /**
- * Low-latency real-time polyphonic piano synthesizer built on Android AudioTrack.
- * Generates warm acoustic-like electric/grand piano tones with harmonics and natural ADSR decay,
- * supporting both staccato tap notes and sustained hold notes.
+ * Low-latency real-time polyphonic piano synthesizer.
+ * Uses native Google Oboe (`libkeyfall_audio.so`) at the device's hardware sample rate
+ * when available, and gracefully falls back to Android [AudioTrack] + [SynthRenderer]
+ * otherwise (e.g., unsupported emulators or pure-JVM unit tests).
  */
 class PianoSynth {
 
@@ -394,70 +395,150 @@ class PianoSynth {
     }
 
     private val renderer = SynthRenderer(SAMPLE_RATE)
+    private val nextNativeVoiceId = AtomicInteger(1)
+    private val lifecycleLock = Any()
 
     @Volatile
     private var isRunning = false
 
     @Volatile
-    var isMuted = false
+    var usingNativeOboe: Boolean = false
+        private set
+
+    @Volatile
+    private var cachedNativeSampleRate: Int = SAMPLE_RATE
+
+    val nativeSampleRate: Int
+        get() = if (usingNativeOboe) {
+            try {
+                val sr = NativeOboeSynth.nativeGetSampleRate()
+                if (sr > 0) sr else cachedNativeSampleRate
+            } catch (_: LinkageError) {
+                cachedNativeSampleRate
+            }
+        } else {
+            SAMPLE_RATE
+        }
+
+    @Volatile
+    var isMuted: Boolean = false
+        set(value) {
+            field = value
+            if (usingNativeOboe) {
+                try {
+                    NativeOboeSynth.nativeSetMuted(value)
+                } catch (_: LinkageError) {
+                    // Ignore if native library unavailable
+                }
+            }
+        }
 
     private var audioThread: Thread? = null
     private var audioTrack: AudioTrack? = null
 
     fun start() {
-        if (isRunning) return
-        isRunning = true
+        synchronized(lifecycleLock) {
+            if (isRunning) return
 
-        val minBuf = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(BUFFER_FRAMES * 4)
+            if (tryStartNativeOboe()) {
+                isRunning = true
+                return
+            }
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
+            usingNativeOboe = false
+            cachedNativeSampleRate = SAMPLE_RATE
+            isRunning = true
 
-        audioTrack = track
-        track.play()
+            val minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(BUFFER_FRAMES * 4)
 
-        audioThread = Thread(::renderLoop, "KeyfallAudioSynth").apply {
-            priority = Thread.MAX_PRIORITY
-            start()
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+
+            audioTrack = track
+            track.play()
+
+            audioThread = Thread(::renderLoop, "KeyfallAudioSynth").apply {
+                priority = Thread.MAX_PRIORITY
+                start()
+            }
+        }
+    }
+
+    private fun tryStartNativeOboe(): Boolean {
+        if (!NativeOboeSynth.ensureLoaded()) {
+            return false
+        }
+        return try {
+            val started = NativeOboeSynth.nativeStart()
+            if (started) {
+                val sr = NativeOboeSynth.nativeGetSampleRate()
+                cachedNativeSampleRate = if (sr > 0) sr else 48000
+                usingNativeOboe = true
+                NativeOboeSynth.nativeSetMuted(isMuted)
+                true
+            } else {
+                AppLog.w(TAG, "Native Oboe failed to start; falling back to AudioTrack")
+                false
+            }
+        } catch (t: Throwable) {
+            AppLog.w(TAG, "Native Oboe startup error; falling back to AudioTrack", t)
+            usingNativeOboe = false
+            false
         }
     }
 
     fun stop() {
-        isRunning = false
-        audioThread?.join(300)
-        audioThread = null
-        renderer.clear()
-        audioTrack?.let { track ->
-            try {
-                track.pause()
-                track.flush()
-                track.stop()
-                track.release()
-            } catch (e: IllegalStateException) {
-                AppLog.w(TAG, "AudioTrack teardown failed", e)
+        synchronized(lifecycleLock) {
+            if (!isRunning && !usingNativeOboe && audioTrack == null) return
+            isRunning = false
+
+            if (usingNativeOboe) {
+                usingNativeOboe = false
+                cachedNativeSampleRate = SAMPLE_RATE
+                try {
+                    NativeOboeSynth.nativeClear()
+                    NativeOboeSynth.nativeStop()
+                } catch (t: Throwable) {
+                    AppLog.w(TAG, "Native Oboe teardown failed", t)
+                }
+                return
             }
+
+            audioThread?.join(300)
+            audioThread = null
+            renderer.clear()
+            audioTrack?.let { track ->
+                try {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                    track.release()
+                } catch (e: IllegalStateException) {
+                    AppLog.w(TAG, "AudioTrack teardown failed", e)
+                }
+            }
+            audioTrack = null
         }
-        audioTrack = null
     }
 
     fun pollSpectrum(outBands: FloatArray) {
@@ -468,6 +549,14 @@ class PianoSynth {
             outBands[2] = 0f
             return
         }
+        if (usingNativeOboe) {
+            try {
+                NativeOboeSynth.nativePollSpectrum(outBands)
+                return
+            } catch (_: LinkageError) {
+                // Fall back to renderer values
+            }
+        }
         outBands[0] = renderer.liveBass
         outBands[1] = renderer.liveMid
         outBands[2] = renderer.liveHigh
@@ -475,21 +564,41 @@ class PianoSynth {
 
     fun playNote(midiNote: Int, velocity: Double = 1.0) {
         if (isMuted) return
+        if (usingNativeOboe) {
+            val freq = SynthRenderer.midiToFreq(midiNote)
+            val gain = (0.34 * velocity.coerceIn(0.2, 1.1)).toFloat()
+            NativeOboeSynth.nativePlayNote(freq, gain, 4.6f)
+            return
+        }
         renderer.enqueueNote(midiNote, velocity)
     }
 
     fun startSustainedNote(midiNote: Int): Int {
         if (isMuted) return -1
+        if (usingNativeOboe) {
+            val id = nextNativeVoiceId.getAndIncrement()
+            val freq = SynthRenderer.midiToFreq(midiNote)
+            NativeOboeSynth.nativeStartSustained(id, freq, 0.32f, 1.4f)
+            return id
+        }
         return renderer.enqueueStartSustained(midiNote)
     }
 
     fun stopSustainedNote(voiceId: Int) {
         if (voiceId <= 0) return
+        if (usingNativeOboe) {
+            NativeOboeSynth.nativeStopSustained(voiceId)
+            return
+        }
         renderer.enqueueStopSustained(voiceId)
     }
 
     fun playErrorSound() {
         if (isMuted) return
+        if (usingNativeOboe) {
+            NativeOboeSynth.nativePlayError()
+            return
+        }
         renderer.enqueueErrorSound()
     }
 

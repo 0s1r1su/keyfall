@@ -18,4 +18,6 @@ app/build
 *.jks
 *.keystore
 Keyfall-*.apk
+Keyfall-*.apk.sha256
+RELEASE_NOTES_*.md
 Запись экрана/

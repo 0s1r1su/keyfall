@@ -23,12 +23,15 @@ data class ExtractedAlbumArt(
 
 /**
  * Pure-Kotlin pixel color quantizer + Android ID3 embedded album art extractor.
- * Extracts embedded artwork from MP3/FLAC/M4A files, writes a compact 256px JPEG cache,
+ * Extracts embedded artwork from MP3/FLAC/M4A files, writes a compact 384px JPEG cache,
  * and computes vibrant accent colors for [com.keyfall.app.ui.theme.GameTheme.ALBUM_ADAPTIVE].
  */
 object AlbumArtExtractor {
     private const val TAG = "AlbumArtExtractor"
-    private const val MAX_THUMB_PX = 256
+    private const val MAX_THUMB_PX = 384
+    private const val BACKDROP_SIZE_PX = 64
+    private const val BACKDROP_BLUR_RADIUS = 6
+    private const val BACKDROP_BLUR_PASSES = 3
 
     fun artCacheFileFor(audioFilePath: String): File = File("$audioFilePath.art.jpg")
     fun paletteCacheFileFor(audioFilePath: String): File = File("$audioFilePath.pal")
@@ -47,7 +50,7 @@ object AlbumArtExtractor {
         return try {
             artFile.parentFile?.mkdirs()
             FileOutputStream(artFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 85, fos)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 90, fos)
             }
             val pixels = IntArray(bitmap.width * bitmap.height)
             bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
@@ -64,6 +67,141 @@ object AlbumArtExtractor {
 
     fun loadCachedPalette(audioFilePath: String): AlbumPalette? =
         readPaletteFile(paletteCacheFileFor(audioFilePath))
+
+    /**
+     * Decodes [artPath] safely into a smooth 64x64 ARGB_8888 bitmap blurred with 3 passes of
+     * separable horizontal + vertical box blur (`radius = 6`), using zero RenderScript and
+     * reusing scratch buffers across passes. Returns `null` if blank, missing, or corrupt.
+     */
+    fun decodeBlurredBackdropBitmap(artPath: String): Bitmap? {
+        if (artPath.isBlank()) return null
+        val file = File(artPath)
+        if (!file.exists() || !file.isFile) return null
+
+        val size = BACKDROP_SIZE_PX
+        var decoded: Bitmap? = null
+        var scaled: Bitmap? = null
+        var result: Bitmap? = null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sample = 1
+            while (bounds.outWidth / sample > size * 2 || bounds.outHeight / sample > size * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+            if (decoded.width <= 0 || decoded.height <= 0) return null
+
+            scaled = if (decoded.width == size && decoded.height == size) {
+                decoded
+            } else {
+                Bitmap.createScaledBitmap(decoded, size, size, true)
+            }
+            val pixels = IntArray(size * size)
+            scaled.getPixels(pixels, 0, size, 0, 0, size, size)
+
+            if (scaled !== decoded) {
+                scaled.recycle()
+                scaled = null
+            }
+            decoded.recycle()
+            decoded = null
+
+            val scratch = IntArray(size * size)
+            repeat(BACKDROP_BLUR_PASSES) {
+                boxBlurHorizontal(pixels, scratch, size, BACKDROP_BLUR_RADIUS)
+                boxBlurVertical(scratch, pixels, size, BACKDROP_BLUR_RADIUS)
+            }
+
+            result = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            result.setPixels(pixels, 0, size, 0, 0, size, size)
+            val completed = result
+            result = null
+            completed
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to decode blurred backdrop for ${file.name}", e)
+            result?.recycle()
+            null
+        } finally {
+            if (scaled != null && scaled !== decoded && !scaled.isRecycled) {
+                scaled.recycle()
+            }
+            if (decoded != null && !decoded.isRecycled) {
+                decoded.recycle()
+            }
+        }
+    }
+
+    private fun boxBlurHorizontal(src: IntArray, dst: IntArray, size: Int, radius: Int) {
+        val window = radius * 2 + 1
+        val maxIdx = size - 1
+        for (y in 0 until size) {
+            val rowOffset = y * size
+            var sumA = 0
+            var sumR = 0
+            var sumG = 0
+            var sumB = 0
+            for (k in -radius..radius) {
+                val p = src[rowOffset + k.coerceIn(0, maxIdx)]
+                sumA += (p ushr 24) and 0xFF
+                sumR += (p ushr 16) and 0xFF
+                sumG += (p ushr 8) and 0xFF
+                sumB += p and 0xFF
+            }
+            for (x in 0 until size) {
+                val a = (sumA + radius) / window
+                val r = (sumR + radius) / window
+                val g = (sumG + radius) / window
+                val b = (sumB + radius) / window
+                dst[rowOffset + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+
+                val addP = src[rowOffset + (x + radius + 1).coerceAtMost(maxIdx)]
+                val remP = src[rowOffset + (x - radius).coerceAtLeast(0)]
+                sumA += ((addP ushr 24) and 0xFF) - ((remP ushr 24) and 0xFF)
+                sumR += ((addP ushr 16) and 0xFF) - ((remP ushr 16) and 0xFF)
+                sumG += ((addP ushr 8) and 0xFF) - ((remP ushr 8) and 0xFF)
+                sumB += (addP and 0xFF) - (remP and 0xFF)
+            }
+        }
+    }
+
+    private fun boxBlurVertical(src: IntArray, dst: IntArray, size: Int, radius: Int) {
+        val window = radius * 2 + 1
+        val maxIdx = size - 1
+        for (x in 0 until size) {
+            var sumA = 0
+            var sumR = 0
+            var sumG = 0
+            var sumB = 0
+            for (k in -radius..radius) {
+                val p = src[k.coerceIn(0, maxIdx) * size + x]
+                sumA += (p ushr 24) and 0xFF
+                sumR += (p ushr 16) and 0xFF
+                sumG += (p ushr 8) and 0xFF
+                sumB += p and 0xFF
+            }
+            for (y in 0 until size) {
+                val a = (sumA + radius) / window
+                val r = (sumR + radius) / window
+                val g = (sumG + radius) / window
+                val b = (sumB + radius) / window
+                dst[y * size + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+
+                val addP = src[(y + radius + 1).coerceAtMost(maxIdx) * size + x]
+                val remP = src[(y - radius).coerceAtLeast(0) * size + x]
+                sumA += ((addP ushr 24) and 0xFF) - ((remP ushr 24) and 0xFF)
+                sumR += ((addP ushr 16) and 0xFF) - ((remP ushr 16) and 0xFF)
+                sumG += ((addP ushr 8) and 0xFF) - ((remP ushr 8) and 0xFF)
+                sumB += (addP and 0xFF) - (remP and 0xFF)
+            }
+        }
+    }
 
     private fun readEmbeddedPictureBytes(audioFile: File): ByteArray? {
         val retriever = MediaMetadataRetriever()

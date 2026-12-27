@@ -14,15 +14,33 @@ val localProps = Properties().apply {
 android {
   namespace = "com.keyfall.app"
   compileSdk = 36
+  ndkVersion = "27.2.12479018"
   defaultConfig {
     applicationId = "com.keyfall.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 5
-    versionName = "1.2.3"
+    versionCode = 6
+    versionName = "2.0.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+    }
+    externalNativeBuild {
+      cmake {
+        arguments += listOf(
+          "-DANDROID_STL=c++_shared",
+          "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+        )
+        cFlags += listOf("-O3")
+        cppFlags += listOf("-O3", "-std=c++17")
+      }
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path = file("src/main/cpp/CMakeLists.txt")
+      version = "4.0.3"
     }
   }
 
@@ -55,9 +73,13 @@ android {
     aidl = false
     buildConfig = true
     shaders = false
+    prefab = true
   }
 
   packaging {
+    jniLibs {
+      useLegacyPackaging = false
+    }
     resources {
       excludes += setOf(
         "/META-INF/{AL2.0,LGPL2.1}",
@@ -121,4 +143,10 @@ dependencies {
 
   // Media3 ExoPlayer
   implementation(libs.androidx.media3.exoplayer)
+
+  // Keyfall v2.0: 16 KB aligned graphics-path, Oboe Low-Latency, ONNX Runtime (CPU INT8), primitive collections
+  implementation(libs.androidx.graphics.path)
+  implementation(libs.google.oboe)
+  implementation(libs.onnxruntime.android)
+  implementation(libs.androidx.collection)
 }

@@ -2,12 +2,13 @@ package com.keyfall.app.ui
 
 import android.app.Application
 import android.net.Uri
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.keyfall.app.BuildConfig
 import com.keyfall.app.audio.AudioBeatAnalyzer
+import com.keyfall.app.audio.AudioOutputProfile
+import com.keyfall.app.audio.AudioOutputProfileManager
 import com.keyfall.app.audio.AudioSpectrumTimeline
 import com.keyfall.app.audio.MelodyPreviewPlayer
 import com.keyfall.app.audio.PianoSynth
@@ -24,14 +25,17 @@ import com.keyfall.app.data.UpdateChecker
 import com.keyfall.app.game.Difficulty
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GameLaunchConfig
+import com.keyfall.app.game.GameplayModifier
 import com.keyfall.app.game.PlaylistPlayOrder
 import com.keyfall.app.game.Track
 import com.keyfall.app.game.TrackLibrary
+import com.keyfall.app.mir.GripMode
 import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.currentDefaultGameTheme
 import com.keyfall.app.util.AppLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,7 +46,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
-@Immutable
+// Deliberately NOT annotated @Immutable: holds large List/Map/Set collections where
+// Strong Skipping Mode O(1) reference equality (===) beats O(N) recursive equals().
 data class AppUiState(
     val tracks: List<Track> = TrackLibrary.tracks,
     val playlists: List<CustomPlaylist> = emptyList(),
@@ -59,6 +64,8 @@ data class AppUiState(
     val gameTheme: GameTheme = currentDefaultGameTheme(),
     val playlistPlayOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
     val audioOffsetMs: Int = 0,
+    val activeOutputProfile: AudioOutputProfile = AudioOutputProfile.SPEAKER,
+    val proMlEnabled: Boolean = true,
     val previewingTrackId: String? = null,
     val activeLaunchConfig: GameLaunchConfig? = null,
     val importProgress: Float? = null,
@@ -79,8 +86,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val scoreRepo = ScoreRepository(application)
     private val customTrackRepo = CustomTrackRepository(application)
     private val playlistRepo = PlaylistRepository(application)
+    private val outputProfileManager = AudioOutputProfileManager(application)
     private val libraryMutex = Mutex()
     private val nextLaunchSessionId = AtomicLong(1L)
+    private var launchJob: Job? = null
 
     private val _uiState = MutableStateFlow(AppUiState())
     val uiState: StateFlow<AppUiState> = _uiState.asStateFlow()
@@ -88,9 +97,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     var pendingImportDifficulty: Difficulty = Difficulty.MEDIUM
 
     init {
+        try {
+            outputProfileManager.register()
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to register AudioOutputProfileManager", e)
+        }
         viewModelScope.launch {
             snapshotFlow { previewPlayer.playingTrackId }.collect { trackId ->
                 _uiState.update { it.copy(previewingTrackId = trackId) }
+            }
+        }
+        viewModelScope.launch {
+            outputProfileManager.activeProfile.collect { profile ->
+                val profileOffset = withContext(Dispatchers.IO) {
+                    scoreRepo.getAudioOffsetMsForProfile(profile.name, profile.defaultOffsetMs)
+                }
+                _uiState.update {
+                    it.copy(
+                        activeOutputProfile = profile,
+                        audioOffsetMs = profileOffset,
+                    )
+                }
             }
         }
         loadInitialState()
@@ -105,7 +132,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val darkTheme = scoreRepo.isDarkTheme()
                 val gameTheme = scoreRepo.getGameTheme()
                 val playlistPlayOrder = scoreRepo.getPlaylistPlayOrder()
-                val audioOffsetMs = scoreRepo.getAudioOffsetMs()
+                val proMlEnabled = scoreRepo.isProMlAnalysisEnabled()
+                val profile = outputProfileManager.activeProfile.value
+                val audioOffsetMs = scoreRepo.getAudioOffsetMsForProfile(
+                    profileName = profile.name,
+                    defaultMs = profile.defaultOffsetMs,
+                )
                 synth.isMuted = !soundEnabled
 
                 _uiState.update {
@@ -115,7 +147,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         darkTheme = darkTheme,
                         gameTheme = gameTheme,
                         playlistPlayOrder = playlistPlayOrder,
+                        activeOutputProfile = profile,
                         audioOffsetMs = audioOffsetMs,
+                        proMlEnabled = proMlEnabled,
                     )
                 }
                 reloadLibraryLocked()
@@ -199,7 +233,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         synth.stop()
     }
 
-    fun importAudio(uri: Uri, difficulty: Difficulty = pendingImportDifficulty) {
+    fun importAudio(
+        uri: Uri,
+        difficulty: Difficulty = pendingImportDifficulty,
+        useProMl: Boolean = _uiState.value.proMlEnabled,
+    ) {
         previewPlayer.stop()
         _uiState.update { it.copy(importError = null, importProgress = 0.02f) }
 
@@ -209,6 +247,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     customTrackRepo.importFromUri(
                         uri = uri,
                         difficulty = difficulty,
+                        gripMode = GripMode.TWO_THUMB,
+                        useProMl = useProMl,
                         onProgress = { progress ->
                             _uiState.update { state -> state.copy(importProgress = progress) }
                         },
@@ -308,10 +348,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         startSpeed: Float,
         startInEndless: Boolean = false,
         chillMode: Boolean = false,
+        selectedDifficulty: Difficulty = track.difficulty,
+        modifiers: Set<GameplayModifier> = emptySet(),
     ) {
+        launchJob?.cancel()
         previewPlayer.stop()
         val clamped = CompletionAndSpeedPolicy.clampStartSpeed(startSpeed)
-        val completed = track.id in _uiState.value.completedTrackIds
+        val currentState = _uiState.value
+        val completed = track.id in currentState.completedTrackIds
         val effectiveEndlessStart = startInEndless && (completed || track.isEndless)
         if (completed) {
             _uiState.update { state ->
@@ -321,16 +365,64 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 scoreRepo.setPreferredStartSpeed(track.id, clamped)
             }
         }
-        _uiState.update { state ->
-            state.copy(
-                activeLaunchConfig = GameLaunchConfig(
-                    tracks = listOf(track),
-                    startSpeedMultiplier = if (completed || track.isEndless) clamped else 1.0f,
-                    launchSessionId = nextLaunchSessionId.getAndIncrement(),
-                    startInEndless = effectiveEndlessStart,
-                    chillMode = chillMode,
+
+        if (track.isCustomAudio) {
+            launchJob = viewModelScope.launch {
+                val launchTrackObj = withContext(Dispatchers.Default) {
+                    try {
+                        if (customTrackRepo.hasMirCache(track)) {
+                            val notes = customTrackRepo.synthesizeOrLoadChart(
+                                track = track,
+                                difficulty = selectedDifficulty,
+                                gripMode = GripMode.TWO_THUMB,
+                            )
+                            if (notes.isNotEmpty()) {
+                                val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(selectedDifficulty)
+                                track.copy(
+                                    difficulty = selectedDifficulty,
+                                    baseSpeed = baseSpeed,
+                                    maxSpeed = baseSpeed * 1.6f,
+                                    timedNotes = notes,
+                                )
+                            } else {
+                                track
+                            }
+                        } else {
+                            track
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLog.w(TAG, "MIR chart synthesis failed for ${track.id}, using cached notes", e)
+                        track
+                    }
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        activeLaunchConfig = GameLaunchConfig(
+                            tracks = listOf(launchTrackObj),
+                            startSpeedMultiplier = if (completed || launchTrackObj.isEndless) clamped else 1.0f,
+                            launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                            startInEndless = effectiveEndlessStart,
+                            chillMode = chillMode,
+                            modifiers = modifiers,
+                        )
+                    )
+                }
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    activeLaunchConfig = GameLaunchConfig(
+                        tracks = listOf(track),
+                        startSpeedMultiplier = if (completed || track.isEndless) clamped else 1.0f,
+                        launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                        startInEndless = effectiveEndlessStart,
+                        chillMode = chillMode,
+                        modifiers = modifiers,
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -339,6 +431,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         startSpeed: Float,
         chillMode: Boolean = false,
         playOrder: PlaylistPlayOrder = _uiState.value.playlistPlayOrder,
+        modifiers: Set<GameplayModifier> = emptySet(),
     ) {
         val currentState = _uiState.value
         val customTracks = currentState.tracks.filter { it.isCustomAudio }
@@ -372,6 +465,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     chillMode = chillMode,
                     playOrder = playOrder,
                     shuffleSeed = if (playOrder == PlaylistPlayOrder.SHUFFLE) System.currentTimeMillis() else 0L,
+                    modifiers = modifiers,
                 )
             )
         }
@@ -568,10 +662,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setAudioOffsetMs(newOffset: Int) {
-        val clamped = newOffset.coerceIn(-150, 150)
+        val clamped = newOffset.coerceIn(
+            ScoreRepository.MIN_AUDIO_OFFSET_MS,
+            ScoreRepository.MAX_AUDIO_OFFSET_MS,
+        )
+        val profile = _uiState.value.activeOutputProfile
         _uiState.update { it.copy(audioOffsetMs = clamped) }
         viewModelScope.launch(Dispatchers.IO) {
-            scoreRepo.setAudioOffsetMs(clamped)
+            scoreRepo.setAudioOffsetMsForProfile(profile.name, clamped)
+        }
+    }
+
+    fun toggleProMlAnalysis() {
+        val next = !_uiState.value.proMlEnabled
+        _uiState.update { it.copy(proMlEnabled = next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setProMlAnalysisEnabled(next)
         }
     }
 
@@ -610,6 +716,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        launchJob?.cancel()
+        try {
+            outputProfileManager.unregister()
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Failed to unregister AudioOutputProfileManager", e)
+        }
         previewPlayer.stop()
         synth.stop()
         super.onCleared()

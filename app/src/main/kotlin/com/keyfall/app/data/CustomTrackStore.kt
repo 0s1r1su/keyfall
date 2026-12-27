@@ -47,6 +47,13 @@ data class StoredTrack(
     val albumSecondaryArgb: Int? = null,
     val albumBgTintArgb: Int? = null,
     val albumArtChecked: Boolean = false,
+    // v2.0 MIR cache metadata (lightweight index; notes stored in .kfchart sidecars)
+    val mirCachePath: String? = null,
+    val primaryBpm: Float = 0f,
+    val gripMode: String = "TWO_THUMB",
+    val proMlUsed: Boolean = false,
+    val noteCount: Int = 0,
+    val timeSignature: String = "4/4",
 )
 
 @Serializable
@@ -57,13 +64,14 @@ data class TrackIndexEnvelope(
 
 /**
  * Pure-JVM atomic JSON persistence for custom track beatmap indices.
- * Supports both legacy v1.1 root JsonArray and v1.2 TrackIndexEnvelope formats,
- * quarantining malformed files without overwriting user data.
+ * Supports legacy v1.1 root JsonArray, v1.2 TrackIndexEnvelope (with inline timedNotes),
+ * and v2.0 lightweight MIR-indexed TrackIndexEnvelope formats, quarantining malformed files
+ * without overwriting user data.
  */
 class CustomTrackStore(private val dir: File) {
 
     companion object {
-        const val CURRENT_INDEX_VERSION = 2
+        const val CURRENT_INDEX_VERSION = 3
         private const val TAG = "CustomTrackStore"
         private const val INDEX_FILENAME = "tracks.json"
         private const val TMP_FILENAME = "tracks.json.tmp"

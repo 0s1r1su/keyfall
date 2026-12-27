@@ -34,6 +34,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.keyfall.app.game.Difficulty
+import com.keyfall.app.game.GameplayModifier
 import com.keyfall.app.game.PlaylistPlayOrder
 import com.keyfall.app.game.SpeedProgression
 import com.keyfall.app.ui.theme.KeyfallTheme
@@ -47,6 +49,8 @@ fun SpeedSelectorOverlay(
     isPlaylist: Boolean = false,
     isCompleted: Boolean = true,
     isEndlessTrack: Boolean = false,
+    isCustomAudio: Boolean = false,
+    initialDifficulty: Difficulty = Difficulty.MEDIUM,
     initialSpeed: Float,
     initialPlayOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
     onDismiss: () -> Unit,
@@ -56,6 +60,23 @@ fun SpeedSelectorOverlay(
         chillMode: Boolean,
         playOrder: PlaylistPlayOrder,
     ) -> Unit,
+    onStartWithDifficulty: ((
+        speed: Float,
+        startInEndless: Boolean,
+        chillMode: Boolean,
+        playOrder: PlaylistPlayOrder,
+        difficulty: Difficulty,
+    ) -> Unit)? = null,
+    initialModifiers: Set<GameplayModifier> = emptySet(),
+    onModifiersChanged: ((Set<GameplayModifier>) -> Unit)? = null,
+    onStartWithModifiers: ((
+        speed: Float,
+        startInEndless: Boolean,
+        chillMode: Boolean,
+        playOrder: PlaylistPlayOrder,
+        difficulty: Difficulty,
+        modifiers: Set<GameplayModifier>,
+    ) -> Unit)? = null,
 ) {
     val colors = KeyfallTheme.colors
     val unlockedSpeed = isCompleted || isEndlessTrack
@@ -68,11 +89,18 @@ fun SpeedSelectorOverlay(
             }
         )
     }
+    var selectedDifficulty by remember(initialDifficulty) { mutableStateOf(initialDifficulty) }
     var chillMode by remember { mutableStateOf(false) }
     var startInEndless by remember(isEndlessTrack) { mutableStateOf(isEndlessTrack) }
     var playOrder by remember(initialPlayOrder) { mutableStateOf(initialPlayOrder) }
-    val topRow = SpeedProgression.START_PRESETS.take(3)
-    val bottomRow = SpeedProgression.START_PRESETS.drop(3)
+    var selectedModifiers by remember(initialModifiers) { mutableStateOf(initialModifiers) }
+    val customDifficulties = remember {
+        listOf(Difficulty.EASY, Difficulty.MEDIUM, Difficulty.HARD)
+    }
+    val modifierRows = remember { GameplayModifier.entries.chunked(2) }
+    val bonusPct = remember(selectedModifiers) { selectedModifiers.sumOf { it.scoreBonusPct } }
+    val topRow = remember { SpeedProgression.START_PRESETS.take(3) }
+    val bottomRow = remember { SpeedProgression.START_PRESETS.drop(3) }
 
     Box(
         modifier = Modifier
@@ -206,6 +234,163 @@ fun SpeedSelectorOverlay(
                     )
                 }
 
+                if (!isPlaylist && isCustomAudio) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "СЛОЖНОСТЬ КАРТЫ",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.3.sp,
+                        color = colors.textLight,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        customDifficulties.forEach { diff ->
+                            val active = selectedDifficulty == diff
+                            Surface(
+                                onClick = { selectedDifficulty = diff },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (active) colors.accentSoft else colors.surface,
+                                border = BorderStroke(
+                                    width = if (active) 1.5.dp else 1.dp,
+                                    color = if (active) colors.accent else colors.hairline,
+                                ),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(vertical = 9.dp, horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = diff.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (active) colors.accent else colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "МОДИФИКАТОРЫ",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.3.sp,
+                        color = colors.textLight,
+                    )
+                    if (bonusPct > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.goldSoft,
+                            border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.45f)),
+                        ) {
+                            Text(
+                                text = "+$bonusPct% очков",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = colors.gold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                modifierRows.forEachIndexed { rowIdx, rowMods ->
+                    if (rowIdx > 0) Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        rowMods.forEach { mod ->
+                            val active = mod in selectedModifiers
+                            val isBonusMod = mod.scoreBonusPct > 0
+                            val chipBg = when {
+                                active && isBonusMod -> colors.goldSoft
+                                active -> colors.accentSoft
+                                else -> colors.surface
+                            }
+                            val chipBorder = when {
+                                active && isBonusMod -> colors.gold
+                                active -> colors.accent
+                                else -> colors.hairline
+                            }
+                            val chipFg = when {
+                                active && isBonusMod -> colors.gold
+                                active -> colors.accent
+                                else -> colors.textPrimary
+                            }
+                            Surface(
+                                onClick = {
+                                    val next = if (active) {
+                                        selectedModifiers - mod
+                                    } else {
+                                        selectedModifiers + mod
+                                    }
+                                    selectedModifiers = next
+                                    onModifiersChanged?.invoke(next)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                                color = chipBg,
+                                border = BorderStroke(if (active) 1.5.dp else 1.dp, chipBorder),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = mod.shortLabel,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = chipFg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isBonusMod) {
+                                        Text(
+                                            text = "+${mod.scoreBonusPct}%",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = if (active) colors.gold else colors.textLight,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(start = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (selectedModifiers.isEmpty()) {
+                        "Без модификаторов — стандартные правила"
+                    } else {
+                        selectedModifiers.joinToString(" · ") { it.subtitle }
+                    },
+                    fontSize = 11.sp,
+                    color = colors.textMuted,
+                    lineHeight = 15.sp,
+                )
+
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
@@ -266,7 +451,28 @@ fun SpeedSelectorOverlay(
                 Spacer(modifier = Modifier.height(20.dp))
 
                 Button(
-                    onClick = { onStart(selectedSpeed, startInEndless, chillMode, playOrder) },
+                    onClick = {
+                        val modCb = onStartWithModifiers
+                        val diffCb = onStartWithDifficulty
+                        when {
+                            modCb != null -> modCb(
+                                selectedSpeed,
+                                startInEndless,
+                                chillMode,
+                                playOrder,
+                                selectedDifficulty,
+                                selectedModifiers,
+                            )
+                            diffCb != null -> diffCb(
+                                selectedSpeed,
+                                startInEndless,
+                                chillMode,
+                                playOrder,
+                                selectedDifficulty,
+                            )
+                            else -> onStart(selectedSpeed, startInEndless, chillMode, playOrder)
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),
@@ -279,11 +485,14 @@ fun SpeedSelectorOverlay(
                     val modeSuffix = buildString {
                         if (chillMode) append(" · Chill")
                         if (startInEndless && !isPlaylist && !isEndlessTrack) append(" · ∞")
+                        if (bonusPct > 0) append(" · +$bonusPct%")
                     }
                     Text(
                         text = String.format(Locale.US, "Старт · %.1f×%s", selectedSpeed, modeSuffix),
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
