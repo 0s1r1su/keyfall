@@ -21,16 +21,6 @@ kotlin {
         }
     }
 
-    val iosArm64Target = iosArm64()
-    val iosSimArm64Target = iosSimulatorArm64()
-
-    listOf(iosArm64Target, iosSimArm64Target).forEach { iosTarget ->
-        iosTarget.binaries.framework {
-            baseName = "KeyfallShared"
-            isStatic = true
-        }
-    }
-
     sourceSets {
         commonMain.dependencies {
             implementation(libs.compose.mp.runtime)

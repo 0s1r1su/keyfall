@@ -23,9 +23,3 @@ RELEASE_NOTES_*.md
 rustore_bundle/
 Запись экрана/
 shared/build
-iosApp/build
-iosApp/Pods
-iosApp/*.xcodeproj
-iosApp/*.xcworkspace
-Keyfall-*.ipa
-Keyfall-*.ipa.sha256
