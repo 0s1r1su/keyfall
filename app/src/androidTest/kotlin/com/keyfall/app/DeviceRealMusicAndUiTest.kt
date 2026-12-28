@@ -151,8 +151,8 @@ class DeviceRealMusicAndUiTest {
         assertTrue(beatmap.notes.isNotEmpty())
 
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val specFile = com.keyfall.app.audio.AudioSpectrumTimeline.sidecarFileFor(targetFile.absolutePath)
-        beatmap.spectrum?.writeToFile(specFile)
+        val specPath = com.keyfall.app.audio.AudioSpectrumTimeline.sidecarPathFor(targetFile.absolutePath)
+        beatmap.spectrum?.writeToPath(specPath)
 
         val track = Track(
             id = "device_test_${targetFile.nameWithoutExtension}",

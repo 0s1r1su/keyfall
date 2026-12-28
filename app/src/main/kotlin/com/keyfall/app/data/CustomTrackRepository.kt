@@ -183,8 +183,8 @@ class CustomTrackRepository(private val context: Context) {
                         difficulty = diff,
                         baseSpeed = baseSpeed,
                     )
-                    val specFile = AudioSpectrumTimeline.sidecarFileFor(entry.audioFilePath)
-                    val spec = AudioSpectrumTimeline.readFromFile(specFile)
+                    val specPath = AudioSpectrumTimeline.sidecarPathFor(entry.audioFilePath)
+                    val spec = AudioSpectrumTimeline.readFromPath(specPath)
                     if (spec != null && rebalanced.none { it.isGold }) {
                         ChartGenerator.enrichGoldNotesFromSpectrum(rebalanced, spec)
                     } else {
@@ -202,16 +202,19 @@ class CustomTrackRepository(private val context: Context) {
             }
 
             var artPath = entry.albumArtPath?.takeIf { File(it).exists() }
+            val primaryArgb = entry.albumPrimaryArgb
+            val secondaryArgb = entry.albumSecondaryArgb
+            val bgTintArgb = entry.albumBgTintArgb
             var albumPalette = if (
                 artPath != null &&
-                entry.albumPrimaryArgb != null &&
-                entry.albumSecondaryArgb != null &&
-                entry.albumBgTintArgb != null
+                primaryArgb != null &&
+                secondaryArgb != null &&
+                bgTintArgb != null
             ) {
                 AlbumPalette(
-                    primaryArgb = entry.albumPrimaryArgb,
-                    secondaryArgb = entry.albumSecondaryArgb,
-                    backgroundTintArgb = entry.albumBgTintArgb,
+                    primaryArgb = primaryArgb,
+                    secondaryArgb = secondaryArgb,
+                    backgroundTintArgb = bgTintArgb,
                 )
             } else {
                 artPath?.let { AlbumArtExtractor.loadCachedPalette(entry.audioFilePath) }
@@ -577,7 +580,7 @@ class CustomTrackRepository(private val context: Context) {
         if (mir != null) {
             return mir.toAudioSpectrumTimeline()
         }
-        return AudioSpectrumTimeline.readFromFile(AudioSpectrumTimeline.sidecarFileFor(audioPath))
+        return AudioSpectrumTimeline.readFromPath(AudioSpectrumTimeline.sidecarPathFor(audioPath))
     }
 
     fun deleteTrack(trackId: String) {
@@ -605,7 +608,7 @@ class CustomTrackRepository(private val context: Context) {
                 deleteIfExists(customMirFile, "custom .kfmir cache", trackId)
             }
         }
-        deleteIfExists(AudioSpectrumTimeline.sidecarFileFor(audioPath), "spectrum sidecar", trackId)
+        deleteIfExists(File(AudioSpectrumTimeline.sidecarPathFor(audioPath)), "spectrum sidecar", trackId)
         deleteIfExists(AlbumArtExtractor.artCacheFileFor(audioPath), "album art cache", trackId)
         deleteIfExists(AlbumArtExtractor.paletteCacheFileFor(audioPath), "album palette cache", trackId)
     }
@@ -661,7 +664,7 @@ class CustomTrackRepository(private val context: Context) {
                 add(abs)
                 add(KfMirBinaryCodec.sidecarFileFor(abs).absolutePath)
                 entry.mirCachePath?.let { add(File(it).absolutePath) }
-                add(AudioSpectrumTimeline.sidecarFileFor(abs).absolutePath)
+                add(AudioSpectrumTimeline.sidecarPathFor(abs))
                 add(AlbumArtExtractor.artCacheFileFor(abs).absolutePath)
                 add(AlbumArtExtractor.paletteCacheFileFor(abs).absolutePath)
             }
@@ -669,7 +672,7 @@ class CustomTrackRepository(private val context: Context) {
         val inFlightSidecarPaths = buildSet<String> {
             for (p in preSnapshotInFlight) {
                 add(KfMirBinaryCodec.sidecarFileFor(p).absolutePath)
-                add(AudioSpectrumTimeline.sidecarFileFor(p).absolutePath)
+                add(AudioSpectrumTimeline.sidecarPathFor(p))
                 add(AlbumArtExtractor.artCacheFileFor(p).absolutePath)
                 add(AlbumArtExtractor.paletteCacheFileFor(p).absolutePath)
             }

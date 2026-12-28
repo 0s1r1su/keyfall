@@ -44,8 +44,9 @@ class MelodyPreviewPlayer(
         stop()
         playingTrackId = track.id
 
-        if (track.isCustomAudio && track.audioFilePath != null) {
-            startCustomAudioPreview(track.id, track.audioFilePath, track.durationSec)
+        val audioPath = track.audioFilePath
+        if (track.isCustomAudio && audioPath != null) {
+            startCustomAudioPreview(track.id, audioPath, track.durationSec)
         } else {
             startSynthPreview(track)
         }

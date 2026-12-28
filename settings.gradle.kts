@@ -32,4 +32,5 @@ plugins {
 
 rootProject.name = "Keyfall"
 
+include(":shared")
 include(":app")

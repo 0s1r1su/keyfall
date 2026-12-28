@@ -46,34 +46,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
-// Deliberately NOT annotated @Immutable: holds large List/Map/Set collections where
-// Strong Skipping Mode O(1) reference equality (===) beats O(N) recursive equals().
-data class AppUiState(
-    val tracks: List<Track> = TrackLibrary.tracks,
-    val playlists: List<CustomPlaylist> = emptyList(),
-    val bestScores: Map<String, Int> = emptyMap(),
-    val bestRanks: Map<String, TrackRank> = emptyMap(),
-    val playlistBestScores: Map<String, Int> = emptyMap(),
-    val playlistBestRanks: Map<String, TrackRank> = emptyMap(),
-    val completedTrackIds: Set<String> = emptySet(),
-    val preferredSpeeds: Map<String, Float> = emptyMap(),
-    val bestCombo: Int = 0,
-    val soundEnabled: Boolean = true,
-    val hapticsEnabled: Boolean = true,
-    val darkTheme: Boolean = false,
-    val gameTheme: GameTheme = currentDefaultGameTheme(),
-    val playlistPlayOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
-    val audioOffsetMs: Int = 0,
-    val activeOutputProfile: AudioOutputProfile = AudioOutputProfile.SPEAKER,
-    val proMlEnabled: Boolean = true,
-    val previewingTrackId: String? = null,
-    val activeLaunchConfig: GameLaunchConfig? = null,
-    val importProgress: Float? = null,
-    val importError: String? = null,
-    val libraryError: String? = null,
-    val availableUpdate: AppUpdateInfo? = null,
-)
-
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
@@ -482,7 +454,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (file.exists()) {
                     withContext(Dispatchers.Default) {
                         val beatmap = AudioBeatAnalyzer.analyze(file, Difficulty.MEDIUM)
-                        beatmap.spectrum?.writeToFile(AudioSpectrumTimeline.sidecarFileFor(file.absolutePath))
+                        beatmap.spectrum?.writeToPath(AudioSpectrumTimeline.sidecarPathFor(file.absolutePath))
                         val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(Difficulty.MEDIUM)
                         Track(
                             id = "debug_${file.nameWithoutExtension}",

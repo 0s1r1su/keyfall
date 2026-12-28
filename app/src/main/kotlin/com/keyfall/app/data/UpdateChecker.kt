@@ -8,12 +8,6 @@ import kotlinx.serialization.json.Json
 import java.net.HttpURLConnection
 import java.net.URL
 
-@Immutable
-data class AppUpdateInfo(
-    val latestVersion: String,
-    val downloadUrl: String,
-)
-
 @Serializable
 private data class GitHubAssetDto(
     val name: String = "",
