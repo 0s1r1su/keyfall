@@ -1,7 +1,11 @@
 package com.keyfall.app.util
 
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import java.util.Calendar
 import java.util.UUID
+
+actual val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 
 actual fun currentTimeMillis(): Long = System.currentTimeMillis()
 

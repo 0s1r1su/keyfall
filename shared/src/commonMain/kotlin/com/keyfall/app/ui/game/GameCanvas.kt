@@ -42,8 +42,8 @@ import com.keyfall.app.game.Tile
 import com.keyfall.app.game.TileState
 import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.KeyfallTheme
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
+import com.keyfall.app.ui.theme.LocalAppFontFamily
+import com.keyfall.app.util.ioDispatcher
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.sin
@@ -91,7 +91,7 @@ fun GameCanvas(
     val albumArtPath = engine.track.albumArtPath
     val albumArtBitmap by produceState<ImageBitmap?>(initialValue = null, albumArtPath, isAlbumTheme) {
         value = if (isAlbumTheme && !albumArtPath.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 try {
                     PlatformAlbumArt.decodeBlurredBackdrop(albumArtPath)
                 } catch (_: Exception) {
@@ -103,9 +103,11 @@ fun GameCanvas(
         }
     }
 
-    val startTextStyle = remember(colors.tileText) {
+    val appFontFamily = LocalAppFontFamily.current
+    val startTextStyle = remember(colors.tileText, appFontFamily) {
         TextStyle(
             color = colors.tileText,
+            fontFamily = appFontFamily,
             fontSize = 15.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 2.1.sp,
@@ -117,9 +119,10 @@ fun GameCanvas(
     val goldBadgeColor = remember(colors.isDark) {
         if (colors.isDark) Color(0xFF1A1200) else Color.White
     }
-    val goldBadgeStyle = remember(goldBadgeColor) {
+    val goldBadgeStyle = remember(goldBadgeColor, appFontFamily) {
         TextStyle(
             color = goldBadgeColor,
+            fontFamily = appFontFamily,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             letterSpacing = 0.96.sp,
@@ -128,9 +131,10 @@ fun GameCanvas(
     val goldBadgeLayout = remember(textMeasurer, goldBadgeStyle) {
         textMeasurer.measure(text = "★ ×2", style = goldBadgeStyle, maxLines = 1)
     }
-    val floatTextStyle = remember {
+    val floatTextStyle = remember(appFontFamily) {
         TextStyle(
             color = Color.White,
+            fontFamily = appFontFamily,
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
         )

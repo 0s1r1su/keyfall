@@ -43,8 +43,7 @@ import com.keyfall.app.game.Difficulty
 import com.keyfall.app.game.Track
 import com.keyfall.app.ui.theme.KeyfallTheme
 import com.keyfall.app.util.format1f
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
+import com.keyfall.app.util.ioDispatcher
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -71,7 +70,7 @@ fun TrackCard(
     val thumbBitmap by produceState<ImageBitmap?>(initialValue = null, track.albumArtPath) {
         val p = track.albumArtPath
         value = if (!p.isNullOrBlank()) {
-            withContext(Dispatchers.IO) {
+            withContext(ioDispatcher) {
                 try {
                     PlatformAlbumArt.decodeThumbnail(p)
                 } catch (_: Exception) {

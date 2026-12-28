@@ -21,6 +21,16 @@ kotlin {
         }
     }
 
+    @OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
+    wasmJs {
+        browser {
+            commonWebpackConfig {
+                outputFileName = "keyfall-pwa.js"
+            }
+        }
+        binaries.executable()
+    }
+
     sourceSets {
         commonMain.dependencies {
             implementation(libs.compose.mp.runtime)
@@ -35,5 +45,63 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.core.ktx)
         }
+
+        wasmJsMain.dependencies {
+            implementation("org.jetbrains.kotlinx:kotlinx-browser:0.3.1")
+            implementation(npm("onnxruntime-web", "1.22.0"))
+        }
     }
+}
+
+val bundlePwaExtras by tasks.registering {
+    val distDir = layout.buildDirectory.dir("dist/wasmJs/productionExecutable")
+    val modelFile = rootProject.file("app/src/main/assets/models/keyfall_net_v1.onnx")
+    val licenseFile = rootProject.file("app/src/main/assets/models/BEAT_THIS_LICENSE.txt")
+    val rootBuildDir = rootProject.layout.buildDirectory
+
+    doLast {
+        val out = distDir.get().asFile
+        if (!out.exists()) out.mkdirs()
+
+        // Empty .nojekyll so GitHub Pages serves dotfiles and raw .wasm/.mjs cleanly
+        out.resolve(".nojekyll").writeText("")
+
+        // Copy bundled Keyfall-Net ONNX model & license
+        val modelsDir = out.resolve("models").apply { mkdirs() }
+        if (modelFile.exists()) {
+            modelFile.copyTo(modelsDir.resolve("keyfall_net_v1.onnx"), overwrite = true)
+        } else {
+            logger.warn("Missing ONNX model at ${modelFile.absolutePath}")
+        }
+        if (licenseFile.exists()) {
+            licenseFile.copyTo(modelsDir.resolve("BEAT_THIS_LICENSE.txt"), overwrite = true)
+        }
+
+        // Copy self-hosted onnxruntime-web runtime assets from Gradle npm cache
+        val ortFiles = setOf(
+            "ort.wasm.min.js",
+            "ort-wasm-simd-threaded.mjs",
+            "ort-wasm-simd-threaded.wasm",
+        )
+        val ortDir = out.resolve("ort").apply { mkdirs() }
+        val searchRoot = rootBuildDir.get().asFile
+        val found = mutableSetOf<String>()
+        if (searchRoot.exists()) {
+            searchRoot.walkTopDown()
+                .filter { it.isFile && it.name in ortFiles && it.path.contains("onnxruntime-web") && it.parentFile.name == "dist" }
+                .forEach { src ->
+                    if (found.add(src.name)) {
+                        src.copyTo(ortDir.resolve(src.name), overwrite = true)
+                    }
+                }
+        }
+        val missing = ortFiles - found
+        if (missing.isNotEmpty()) {
+            logger.warn("onnxruntime-web dist files not found in ${searchRoot.absolutePath}: $missing")
+        }
+    }
+}
+
+tasks.matching { it.name == "wasmJsBrowserDistribution" }.configureEach {
+    finalizedBy(bundlePwaExtras)
 }

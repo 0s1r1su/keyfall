@@ -1,0 +1,72 @@
+name: Deploy Keyfall PWA to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build wasmJs PWA bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build production wasmJs distribution
+        run: |
+          chmod +x gradlew
+          ./gradlew :shared:wasmJsBrowserDistribution --no-daemon
+
+      - name: Verify PWA bundle completeness
+        run: |
+          DIST="shared/build/dist/wasmJs/productionExecutable"
+          test -s "$DIST/index.html"
+          test -s "$DIST/keyfall-pwa.js"
+          test -s "$DIST/manifest.webmanifest"
+          test -s "$DIST/sw.js"
+          test -s "$DIST/keyfall-host.js"
+          test -s "$DIST/onnx-worker.js"
+          test -s "$DIST/models/keyfall_net_v1.onnx"
+          test -s "$DIST/ort/ort.wasm.min.js"
+          test -s "$DIST/ort/ort-wasm-simd-threaded.wasm"
+          test -f "$DIST/.nojekyll"
+          ls -lh "$DIST" "$DIST/models" "$DIST/ort"
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: shared/build/dist/wasmJs/productionExecutable
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
