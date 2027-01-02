@@ -48,10 +48,12 @@ jobs:
           test -s "$DIST/sw.js"
           test -s "$DIST/keyfall-host.js"
           test -s "$DIST/onnx-worker.js"
+          test -s "$DIST/mir-dsp-worker.js"
           test -s "$DIST/models/keyfall_net_v1.onnx"
           test -s "$DIST/ort/ort.wasm.min.js"
           test -s "$DIST/ort/ort-wasm-simd-threaded.wasm"
           test -f "$DIST/.nojekyll"
+          test -z "$(find "$DIST" -name '*.map')"
           ls -lh "$DIST" "$DIST/models" "$DIST/ort"
 
       - name: Upload GitHub Pages artifact

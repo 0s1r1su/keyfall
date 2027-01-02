@@ -270,8 +270,9 @@ class GameEngineTest {
 
     @Test
     fun rankComputationMatchesThresholds() {
-        assertEquals(TrackRank.S, TrackRank.compute(score = 150, accuracyPct = 70, finishedMelody = true))
-        assertEquals(TrackRank.A, TrackRank.compute(score = 130, accuracyPct = 50, finishedMelody = false))
+        assertEquals(TrackRank.S, TrackRank.compute(score = 150, accuracyPct = 85, finishedMelody = true))
+        assertEquals(TrackRank.A, TrackRank.compute(score = 130, accuracyPct = 70, finishedMelody = false))
+        assertEquals(TrackRank.A, TrackRank.compute(score = 150, accuracyPct = 70, finishedMelody = true))
         assertEquals(TrackRank.B, TrackRank.compute(score = 70, accuracyPct = 40, finishedMelody = false))
         assertEquals(TrackRank.C, TrackRank.compute(score = 20, accuracyPct = 20, finishedMelody = false))
         assertEquals(TrackRank.NONE, TrackRank.compute(score = 5, accuracyPct = 10, finishedMelody = false))

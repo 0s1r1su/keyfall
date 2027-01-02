@@ -22,7 +22,7 @@ namespace keyfall::audio {
  *   pushing fixed-size commands into a single-producer/single-consumer ring buffer.
  * - The Oboe audio callback (onAudioReady) is strictly lock-free, allocation-free,
  *   and JNI-free: it only pops commands via acquire/release atomics, renders float samples,
- *   and updates 3-band live spectrum atomics.
+ *   and pushes mono output samples into a lock-free ring buffer for off-RT FFT analysis.
  */
 class OboeSynthEngine {
 public:
@@ -36,6 +36,15 @@ public:
     static constexpr int32_t kCommandMask = kCommandCapacity - 1;
     static constexpr int32_t kFftSize = 512;
     static constexpr int32_t kFftHalf = kFftSize / 2;
+    static constexpr int32_t kFftRingSize = 4096;
+    static constexpr uint32_t kFftRingMask = static_cast<uint32_t>(kFftRingSize - 1);
+
+    enum class SynthTimbre : int32_t {
+        GrandPiano = 0,
+        RhodesEp = 1,
+        MusicBox = 2,
+        NeonSynth = 3,
+    };
 
     OboeSynthEngine();
     ~OboeSynthEngine();
@@ -53,6 +62,7 @@ public:
     bool isLowLatency() const noexcept { return isLowLatency_.load(std::memory_order_relaxed); }
 
     void setMuted(bool muted) noexcept;
+    void setTimbre(int32_t timbreId) noexcept;
     void playNote(float freqHz, float gain, float decayRate);
     void startSustained(int32_t voiceId, float freqHz, float gain, float decayRate);
     void stopSustained(int32_t voiceId);
@@ -83,10 +93,20 @@ private:
         int32_t id = 0;
         float phase01 = 0.0f;
         float phaseInc01 = 0.0f;
+        float auxPhase01 = 0.0f;
+        float auxPhaseInc01 = 0.0f;
+        bool auxEnabled = false;
         bool isSustained = false;
         bool isError = false;
+        int32_t timbre = 0;
+        float pitchNorm = 0.4f;
+        int32_t maxHarmonic = 7;
         int32_t elapsedSamples = 0;
         int32_t attackSamples = 1;
+        int32_t hammerSamples = 0;
+        float invHammerSamples = 0.0f;
+        uint32_t hammerNoiseState = 0x13579BDFu;
+        float hammerFilter = 0.0f;
         float gain = 0.0f;
         float env = 0.0f;
         float decayPerSample = 1.0f;
@@ -104,6 +124,7 @@ private:
             bool errorTone,
             float noteGain,
             float decayRate,
+            int32_t timbreId,
             int32_t sampleRate) noexcept;
 
         void copyFromForSteal(const VoiceSlot& src, float stealReleaseStep) noexcept;
@@ -113,18 +134,13 @@ private:
     public:
         SpectrumAnalyzer();
         void reset(int32_t sampleRate) noexcept;
-        void pushSamplesAndAnalyze(const float* samples, int32_t count, float outBands[3], bool& updated) noexcept;
+        void analyzeWindow(const float samples[kFftSize], float outBands[3]) noexcept;
 
     private:
-        void computeFftBands(float outBands[3]) noexcept;
         static float compressEnergy(float x) noexcept;
 
         int32_t sampleRate_ = kDefaultSampleRate;
-        int32_t ringWrite_ = 0;
-        int32_t hopCounter_ = 0;
-        int32_t hopSize_ = 256;
 
-        std::array<float, kFftSize> ring_{};
         std::array<float, kFftSize> window_{};
         std::array<float, kFftSize> real_{};
         std::array<float, kFftSize> imag_{};
@@ -181,7 +197,18 @@ private:
     int32_t dspSampleRate_ = kDefaultSampleRate;
     float stealReleaseStep_ = 1.0f / 240.0f;
     float damperReleaseStep_ = 1.0f / 6720.0f;
-    SpectrumAnalyzer spectrum_{};
+
+    // Lock-free FFT ring buffer written strictly by onAudioReady, read by pollSpectrum()
+    std::array<std::atomic<float>, kFftRingSize> fftRing_{};
+    alignas(64) std::atomic<uint32_t> fftWritePos_{0};
+    mutable std::atomic<bool> fftMuteResetPending_{false};
+
+    // Off-RT spectrum analyzer state (never touched inside onAudioReady)
+    mutable std::mutex spectrumMutex_;
+    mutable SpectrumAnalyzer spectrum_{};
+    mutable uint32_t lastFftReadPos_ = 0;
+    mutable int32_t lastSpectrumSampleRate_ = kDefaultSampleRate;
+    mutable std::array<std::atomic<float>, 3> cachedBands_{};
 
     // Lock-free SPSC ring buffer (producer side serialized by producerMutex_, consumer is lock-free)
     std::mutex producerMutex_;
@@ -192,9 +219,7 @@ private:
 
     // Shared real-time atomics
     std::atomic<bool> muted_{false};
-    std::atomic<float> liveBass_{0.0f};
-    std::atomic<float> liveMid_{0.0f};
-    std::atomic<float> liveHigh_{0.0f};
+    std::atomic<int32_t> timbre_{static_cast<int32_t>(SynthTimbre::GrandPiano)};
     std::atomic<int32_t> sampleRate_{0};
     std::atomic<int32_t> framesPerBurst_{0};
     std::atomic<int32_t> performanceMode_{0};

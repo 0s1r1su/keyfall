@@ -141,43 +141,26 @@ class OnnxBeatThisBackend(
             }
         }
 
-        val beatLogits = normalizeBlended(beatSum, weightSum)
-        val downbeatLogits = normalizeBlended(downSum, weightSum)
-        if (!allFinite(beatLogits) || !allFinite(downbeatLogits)) {
-            Log.w(TAG, "Keyfall-Net returned non-finite beat logits; falling back to DSP")
-            return null
-        }
-
-        val beatProb = toSigmoidArray(beatLogits)
-        val downbeatProb = toSigmoidArray(downbeatLogits)
-        val noteProb = noteSum?.let { normalizeBlendedAndSigmoid(it, weightSum) } ?: FloatArray(0)
-        val holdProb = holdSum?.let { normalizeBlendedAndSigmoid(it, weightSum) } ?: FloatArray(0)
-        val chordProb = chordSum?.let { normalizeBlendedAndSigmoid(it, weightSum) } ?: FloatArray(0)
-
-        // Primary beat picks + soft rescue for isolated low-confidence vocal/breakdown frames (p > ~0.35)
-        val rawBeatTimesSec = peakPickLogits(beatLogits, fps = TARGET_FPS, threshold = SOFT_LOGIT_THRESHOLD)
-        val rawDownbeatTimesSec = peakPickLogits(downbeatLogits, fps = TARGET_FPS, threshold = DEFAULT_LOGIT_THRESHOLD)
-        val beatTimesSec = dedupClosePeaks(rawBeatTimesSec, beatLogits, fps = TARGET_FPS, minGapSec = MIN_BEAT_GAP_SEC)
-        val dedupDownbeats = dedupClosePeaks(
-            rawDownbeatTimesSec,
-            downbeatLogits,
-            fps = TARGET_FPS,
-            minGapSec = MIN_DOWNBEAT_GAP_SEC,
-        )
-        val downbeatTimesSec = snapDownbeatsToNearestBeat(dedupDownbeats, beatTimesSec, maxSnapSec = 0.08f)
+        val beatLogits = KeyfallNetPostProcessor.normalizeBlendedLogits(beatSum, weightSum, emptyFallback = -10f)
+        val downbeatLogits = KeyfallNetPostProcessor.normalizeBlendedLogits(downSum, weightSum, emptyFallback = -10f)
+        val noteLogits = noteSum?.let { KeyfallNetPostProcessor.normalizeBlendedLogits(it, weightSum, emptyFallback = -10f) }
+        val holdLogits = holdSum?.let { KeyfallNetPostProcessor.normalizeBlendedLogits(it, weightSum, emptyFallback = -10f) }
+        val chordLogits = chordSum?.let { KeyfallNetPostProcessor.normalizeBlendedLogits(it, weightSum, emptyFallback = -10f) }
         val inferenceMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
 
-        return MlBeatPrediction(
-            beatTimesSec = beatTimesSec,
-            downbeatTimesSec = downbeatTimesSec,
+        val prediction = KeyfallNetPostProcessor.buildPredictionFromLogits(
+            beatLogits = beatLogits,
+            downbeatLogits = downbeatLogits,
+            noteLogits = noteLogits,
+            holdLogits = holdLogits,
+            chordLogits = chordLogits,
             inferenceMs = inferenceMs,
-            backendName = if (withGameplay) BACKEND_NAME else LEGACY_BACKEND_NAME,
-            beatProb50fps = beatProb,
-            downbeatProb50fps = downbeatProb,
-            noteOnsetProb50fps = noteProb,
-            holdSustainProb50fps = holdProb,
-            chordAccentProb50fps = chordProb,
+            withGameplayHeads = withGameplay,
         )
+        if (prediction == null) {
+            Log.w(TAG, "Keyfall-Net returned non-finite beat logits; falling back to DSP")
+        }
+        return prediction
     }
 
     override fun close() {
@@ -369,7 +352,7 @@ class OnnxBeatThisBackend(
         for (i in sum.indices) {
             val w = weights[i]
             val logit = if (w > 1e-6f) sum[i] / w else -10f
-            out[i] = sigmoid(logit)
+            out[i] = KeyfallNetPostProcessor.sigmoid(logit)
         }
         return out
     }
@@ -377,7 +360,7 @@ class OnnxBeatThisBackend(
     private fun toSigmoidArray(logits: FloatArray): FloatArray {
         val out = FloatArray(logits.size)
         for (i in logits.indices) {
-            out[i] = sigmoid(logits[i])
+            out[i] = KeyfallNetPostProcessor.sigmoid(logits[i])
         }
         return out
     }
@@ -456,137 +439,38 @@ class OnnxBeatThisBackend(
         private const val TAG = "OnnxBeatThisBackend"
         private val ZERO_SLICE = FloatArray(1024)
 
-        /**
-         * Smooth linear cross-fade weight across overlapping 30 s chunk edges.
-         */
         fun chunkBlendWeight(
             localIdx: Int,
             validFrames: Int,
             isFirst: Boolean,
             isLast: Boolean,
             overlapFrames: Int = OVERLAP_FRAMES,
-        ): Float {
-            if (overlapFrames <= 1) return 1f
-            var w = 1f
-            if (!isFirst && localIdx < overlapFrames) {
-                w = min(w, 0.05f + 0.95f * (localIdx.toFloat() / (overlapFrames - 1).toFloat()))
-            }
-            if (!isLast && localIdx >= validFrames - overlapFrames) {
-                val distEnd = (validFrames - 1 - localIdx).coerceAtLeast(0)
-                w = min(w, 0.05f + 0.95f * (distEnd.toFloat() / (overlapFrames - 1).toFloat()))
-            }
-            return w
-        }
+        ): Float = KeyfallNetPostProcessor.chunkBlendWeight(
+            localIdx = localIdx,
+            validFrames = validFrames,
+            isFirst = isFirst,
+            isLast = isLast,
+            overlapFrames = overlapFrames,
+        )
 
-        /**
-         * CPJKU minimal postprocessor rule: snap every downbeat timestamp to the nearest
-         * predicted beat within [maxSnapSec] (deduplicating collisions).
-         */
         fun snapDownbeatsToNearestBeat(
             downbeatsSec: FloatArray,
             beatsSec: FloatArray,
             maxSnapSec: Float = 0.08f,
-        ): FloatArray {
-            if (downbeatsSec.isEmpty() || beatsSec.isEmpty()) return downbeatsSec
-            val out = FloatArray(downbeatsSec.size)
-            var outCount = 0
-            var beatIdx = 0
-            for (d in downbeatsSec) {
-                while (beatIdx + 1 < beatsSec.size && beatsSec[beatIdx + 1] < d) {
-                    beatIdx++
-                }
-                var best = d
-                var bestDist = maxSnapSec + 1e-4f
-                val lo = (beatIdx - 1).coerceAtLeast(0)
-                val hi = (beatIdx + 2).coerceAtMost(beatsSec.lastIndex)
-                for (k in lo..hi) {
-                    val dist = abs(beatsSec[k] - d)
-                    if (dist < bestDist) {
-                        bestDist = dist
-                        best = beatsSec[k]
-                    }
-                }
-                if (bestDist <= maxSnapSec) {
-                    if (outCount == 0 || abs(best - out[outCount - 1]) > 0.05f) {
-                        out[outCount++] = best
-                    }
-                } else if (outCount == 0 || abs(d - out[outCount - 1]) > 0.05f) {
-                    out[outCount++] = d
-                }
-            }
-            return if (outCount == out.size) out else out.copyOf(outCount)
-        }
+        ): FloatArray = KeyfallNetPostProcessor.snapDownbeatsToNearestBeat(
+            downbeatsSec = downbeatsSec,
+            beatsSec = beatsSec,
+            maxSnapSec = maxSnapSec,
+        )
 
-        private fun sigmoid(x: Float): Float {
-            if (!x.isFinite()) return if (x > 0f) 1f else 0f
-            return when {
-                x >= 18f -> 1f
-                x <= -18f -> 0f
-                else -> (1.0 / (1.0 + exp(-x.toDouble()))).toFloat()
-            }
-        }
-
-        /**
-         * Pure-Kotlin Beat This! peak picking (no patented DBN):
-         * applies logit threshold (equivalent to sigmoid probability > sigmoid([threshold]),
-         * default `0.0f` <=> probability > `0.5`), local maximum filtering over `±60 ms`
-         * (`±3` frames at `50 fps`), and 3-point parabolic sub-frame refinement.
-         */
         fun peakPickLogits(
             logits: FloatArray,
             fps: Float = TARGET_FPS,
             threshold: Float = DEFAULT_LOGIT_THRESHOLD,
-        ): FloatArray {
-            val n = logits.size
-            if (n == 0 || !fps.isFinite() || fps <= 0f) return FloatArray(0)
-
-            val radius = (PEAK_HALF_WINDOW_SEC * fps).roundToInt().coerceAtLeast(1)
-            val maxPeaks = (n + radius) / (radius + 1)
-            val peaks = FloatArray(maxPeaks)
-            var peakCount = 0
-            val maxFrame = (n - 1).toFloat()
-
-            var i = 0
-            while (i < n) {
-                val value = logits[i]
-                if (value.isFinite() && value > threshold) {
-                    val lo = if (i > radius) i - radius else 0
-                    val hi = if (i + radius < n) i + radius else n - 1
-                    var isLocalMax = true
-                    var j = lo
-                    while (j <= hi) {
-                        val neighbor = logits[j]
-                        if (neighbor.isFinite() && (neighbor > value || (j < i && neighbor == value))) {
-                            isLocalMax = false
-                            break
-                        }
-                        j++
-                    }
-                    if (isLocalMax) {
-                        var refinedFrame = i.toFloat()
-                        if (i > 0 && i < n - 1) {
-                            val y0 = logits[i - 1]
-                            val y1 = value
-                            val y2 = logits[i + 1]
-                            if (y0.isFinite() && y2.isFinite()) {
-                                val denom = y0 - 2f * y1 + y2
-                                if (denom < -1e-6f) {
-                                    val delta = (0.5f * (y0 - y2) / denom).coerceIn(-0.5f, 0.5f)
-                                    refinedFrame = (i + delta).coerceIn(0f, maxFrame)
-                                }
-                            }
-                        }
-                        if (peakCount < peaks.size) {
-                            peaks[peakCount++] = refinedFrame / fps
-                        }
-                        i += radius + 1
-                        continue
-                    }
-                }
-                i++
-            }
-
-            return if (peakCount == peaks.size) peaks else peaks.copyOf(peakCount)
-        }
+        ): FloatArray = KeyfallNetPostProcessor.peakPickLogits(
+            logits = logits,
+            fps = fps,
+            threshold = threshold,
+        )
     }
 }

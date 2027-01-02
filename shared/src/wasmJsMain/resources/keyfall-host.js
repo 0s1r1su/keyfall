@@ -148,6 +148,9 @@
           addParents(nk);
         }
         vfsReady = true;
+        if (navigator.storage && typeof navigator.storage.persist === 'function') {
+          navigator.storage.persist().catch(() => {});
+        }
         callback(true);
       })
       .catch(() => {
@@ -296,10 +299,11 @@
         this.stealStep = 1 / Math.max(1, this.sr * 0.005);
         this.damperStep = 1 / Math.max(1, this.sr * 0.14);
         this.muted = false;
+        this.timbre = 0;
         this.slots = [];
         for (let i = 0; i < this.totalSlots; i++) {
           this.slots.push({
-            active: false, dead: true, id: 0, phase: 0, inc: 0, isError: false,
+            active: false, dead: true, id: 0, phase: 0, inc: 0, isError: false, timbre: 0,
             elapsed: 0, attack: 1, gain: 0, env: 0, decay: 1, bright: 1, brightDecay: 1,
             released: false, relGain: 1, relStep: 0, stealing: false
           });
@@ -338,6 +342,9 @@
               this.muted = !!m.v;
               if (this.muted) this.clearSlots();
               break;
+            case 'timbre':
+              this.timbre = (m.v | 0) & 3;
+              break;
             case 'note':
               if (!this.muted) this.trigger(0, m.f, false, m.g, m.d);
               break;
@@ -355,7 +362,7 @@
               break;
             case 'err':
               if (!this.muted) {
-                for (let k = 0; k < 3; k++) this.trigger(0, this.errorFreqs[k], true, 0.28, 7.5);
+                for (let k = 0; k < 3; k++) this.trigger(0, this.errorFreqs[k], true, 0.18, 7.5);
               }
               break;
             case 'clear':
@@ -394,6 +401,7 @@
         sl.phase = 0;
         sl.inc = Math.max(0, Math.min(0.49, (isFinite(freq) ? freq : 0) / this.sr));
         sl.isError = !!isError;
+        sl.timbre = this.timbre;
         sl.elapsed = 0;
         sl.attack = Math.max(1, Math.floor(this.sr * 0.005));
         sl.gain = isFinite(gain) && gain > 0 ? gain : 0;
@@ -495,10 +503,33 @@
               smp = (this.sampleSine(p) + 0.5 * this.sampleSine(p * 2) + 0.35 * this.sampleSine(p * 3)) * 0.6;
             } else {
               const b = sl.bright;
-              smp = this.sampleSine(p) * 0.62 +
-                    this.sampleSine(p * 2) * 0.24 * (0.4 + 0.6 * b) +
-                    this.sampleSine(p * 3) * 0.10 * b +
-                    this.sampleSine(p * 4) * 0.04 * b;
+              switch (sl.timbre) {
+                case 1: // RHODES_EP
+                  smp = this.sampleSine(p) * 0.72 +
+                        this.sampleSine(p * 2) * 0.19 * b +
+                        this.sampleSine(p * 3) * 0.06 * b * b +
+                        this.sampleSine(p * 7) * 0.03 * b;
+                  break;
+                case 2: // MUSIC_BOX
+                  smp = this.sampleSine(p) * 0.52 +
+                        this.sampleSine(p * 2) * 0.24 +
+                        this.sampleSine(p * 3) * 0.14 * b +
+                        this.sampleSine(p * 5.4) * 0.10 * b;
+                  break;
+                case 3: // NEON_SYNTH
+                  smp = this.sampleSine(p) * 0.46 +
+                        this.sampleSine(p * 2) * 0.24 +
+                        this.sampleSine(p * 3) * 0.15 +
+                        this.sampleSine(p * 4) * 0.10 * b +
+                        this.sampleSine(p * 5) * 0.05 * b;
+                  break;
+                default: // GRAND_PIANO
+                  smp = this.sampleSine(p) * 0.62 +
+                        this.sampleSine(p * 2) * 0.24 * (0.4 + 0.6 * b) +
+                        this.sampleSine(p * 3) * 0.10 * b +
+                        this.sampleSine(p * 4) * 0.04 * b;
+                  break;
+              }
             }
             mix += smp * env * sl.gain;
             sl.phase += sl.inc;
@@ -688,6 +719,77 @@
   let previewSource = null;
   let previewTimer = null;
 
+  // Screen Wake Lock (active playback only)
+  let wakeLockSentinel = null;
+  let wakeLockDesired = false;
+  let wakeLockRequestInFlight = false;
+
+  function getAudioOutputLatencySec(ctx) {
+    if (!ctx) return 0;
+    const base = Number(ctx.baseLatency);
+    const out = Number(ctx.outputLatency);
+    const total = (Number.isFinite(base) ? Math.max(0, base) : 0) + (Number.isFinite(out) ? Math.max(0, out) : 0);
+    return Number.isFinite(total) ? Math.max(0, Math.min(1.0, total)) : 0;
+  }
+
+  async function acquireWakeLock() {
+    wakeLockDesired = true;
+    if (wakeLockSentinel || wakeLockRequestInFlight) return;
+    if (typeof navigator === 'undefined' || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
+      return;
+    }
+    if (typeof document !== 'undefined' && document.hidden) return;
+    wakeLockRequestInFlight = true;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (!wakeLockDesired || (typeof document !== 'undefined' && document.hidden)) {
+        try { await sentinel.release(); } catch {}
+        return;
+      }
+      wakeLockSentinel = sentinel;
+      if (sentinel && typeof sentinel.addEventListener === 'function') {
+        sentinel.addEventListener('release', () => {
+          if (wakeLockSentinel === sentinel) {
+            wakeLockSentinel = null;
+          }
+        });
+      }
+    } catch {
+      // Ignored: battery saver, unsupported context, or denied permission
+    } finally {
+      wakeLockRequestInFlight = false;
+    }
+  }
+
+  function releaseWakeLock() {
+    wakeLockDesired = false;
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    if (sentinel) {
+      try {
+        const p = sentinel.release();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch {}
+    }
+  }
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        const sentinel = wakeLockSentinel;
+        wakeLockSentinel = null;
+        if (sentinel) {
+          try {
+            const p = sentinel.release();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch {}
+        }
+      } else if (activeDeck && activeDeck.playing) {
+        acquireWakeLock();
+      }
+    });
+  }
+
   function cacheDecodedBuffer(path, audioBuffer) {
     if (decodedCache.has(path)) decodedCache.delete(path);
     decodedCache.set(path, audioBuffer);
@@ -732,7 +834,9 @@
 
     const src = ctx.createBufferSource();
     src.buffer = deck.buffer;
-    src.playbackRate.value = 1.0;
+    const rate = Number.isFinite(deck.playbackRate) ? Math.max(0.5, Math.min(1.5, deck.playbackRate)) : 1.0;
+    deck.playbackRate = rate;
+    src.playbackRate.value = rate;
 
     if (!deck.gainNode) {
       deck.gainNode = ctx.createGain();
@@ -743,7 +847,10 @@
 
     const clampedOffset = Math.max(0, Math.min(deck.buffer.duration - 0.01, offsetSec));
     deck.pausedOffsetSec = clampedOffset;
-    deck.startedAtCtxTime = ctx.currentTime - clampedOffset;
+    deck.startedAtCtxTime = ctx.currentTime;
+    deck.startMediaOffsetSec = clampedOffset;
+    deck.smoothedLatencySec = getAudioOutputLatencySec(ctx);
+    deck.lastReportedTimeSec = clampedOffset;
     deck.completed = false;
     deck.playing = true;
     deck.source = src;
@@ -753,22 +860,27 @@
         deck.playing = false;
         deck.completed = true;
         deck.pausedOffsetSec = deck.buffer.duration;
+        deck.lastReportedTimeSec = deck.buffer.duration;
         deck.source = null;
+        if (activeDeck === deck) releaseWakeLock();
       }
     };
     try {
       src.start(0, clampedOffset);
+      if (activeDeck === deck) acquireWakeLock();
       return true;
     } catch {
       deck.playing = false;
       deck.source = null;
+      if (activeDeck === deck) releaseWakeLock();
       return false;
     }
   }
 
   function prepareTrack(filePath, muted, callback) {
     stopDeckSource(activeDeck);
-    activeDeck = { filePath: normPath(filePath), buffer: null, source: null, gainNode: null, startedAtCtxTime: 0, pausedOffsetSec: 0, playing: false, completed: false, muted: !!muted };
+    releaseWakeLock();
+    activeDeck = { filePath: normPath(filePath), buffer: null, source: null, gainNode: null, startedAtCtxTime: 0, pausedOffsetSec: 0, lastReportedTimeSec: 0, smoothedLatencySec: 0, playing: false, completed: false, muted: !!muted };
     const targetDeck = activeDeck;
     loadAudioBuffer(filePath)
       .then((buf) => {
@@ -782,18 +894,63 @@
       });
   }
 
-  function startTrack() {
+  function setTrackMuted(m) {
+    const muted = !!m;
+    if (activeDeck) {
+      activeDeck.muted = muted;
+      if (activeDeck.gainNode) {
+        activeDeck.gainNode.gain.value = muted ? 0 : 1;
+      }
+    }
+    if (standbyDeck) {
+      standbyDeck.muted = muted;
+      if (standbyDeck.gainNode) {
+        standbyDeck.gainNode.gain.value = muted ? 0 : 1;
+      }
+    }
+  }
+
+  function startTrack(offsetSec) {
     if (!activeDeck || !activeDeck.buffer) return false;
-    return startDeckFromOffset(activeDeck, 0);
+    const startOff = Number.isFinite(offsetSec) ? Math.max(0, offsetSec) : 0;
+    return startDeckFromOffset(activeDeck, startOff);
   }
 
   function pauseTrack() {
     if (!activeDeck || !activeDeck.playing) return;
-    const ctx = ensureAudioContext();
-    if (ctx) {
-      activeDeck.pausedOffsetSec = Math.max(0, ctx.currentTime - activeDeck.startedAtCtxTime);
-    }
+    activeDeck.pausedOffsetSec = getTrackTimeSec();
     stopDeckSource(activeDeck);
+    releaseWakeLock();
+  }
+
+  function seekTrack(posSec) {
+    if (!activeDeck) return;
+    const target = Number.isFinite(posSec) ? Math.max(0, posSec) : 0;
+    const clamped = activeDeck.buffer ? Math.min(activeDeck.buffer.duration - 0.01, target) : target;
+    activeDeck.pausedOffsetSec = Math.max(0, clamped);
+    activeDeck.startMediaOffsetSec = activeDeck.pausedOffsetSec;
+    activeDeck.lastReportedTimeSec = activeDeck.pausedOffsetSec;
+    activeDeck.completed = false;
+    if (activeDeck.playing && activeDeck.buffer) {
+      startDeckFromOffset(activeDeck, activeDeck.pausedOffsetSec);
+    }
+  }
+
+  function setTrackRate(rate) {
+    const r = Number.isFinite(rate) ? Math.max(0.5, Math.min(1.5, rate)) : 1.0;
+    if (activeDeck) {
+      const curPos = getTrackTimeSec();
+      const ctx = ensureAudioContext();
+      activeDeck.playbackRate = r;
+      if (activeDeck.source) {
+        activeDeck.source.playbackRate.value = r;
+      }
+      if (activeDeck.playing && ctx) {
+        activeDeck.startMediaOffsetSec = curPos;
+        activeDeck.startedAtCtxTime = ctx.currentTime;
+        activeDeck.smoothedLatencySec = getAudioOutputLatencySec(ctx);
+      }
+    }
   }
 
   function resumeTrack() {
@@ -804,7 +961,10 @@
   function stopTrack() {
     if (!activeDeck) return;
     stopDeckSource(activeDeck);
+    releaseWakeLock();
     activeDeck.pausedOffsetSec = 0;
+    activeDeck.lastReportedTimeSec = 0;
+    activeDeck.smoothedLatencySec = 0;
     activeDeck.completed = false;
   }
 
@@ -814,7 +974,25 @@
     if (!activeDeck.playing) return activeDeck.pausedOffsetSec;
     const ctx = ensureAudioContext();
     if (!ctx) return activeDeck.pausedOffsetSec;
-    return Math.max(0, ctx.currentTime - activeDeck.startedAtCtxTime);
+    const targetLatency = getAudioOutputLatencySec(ctx);
+    const prevLatency = Number.isFinite(activeDeck.smoothedLatencySec)
+      ? activeDeck.smoothedLatencySec
+      : targetLatency;
+    const smoothedLatency = prevLatency + (targetLatency - prevLatency) * 0.1;
+    activeDeck.smoothedLatencySec = smoothedLatency;
+    const baseOffset = Number.isFinite(activeDeck.startMediaOffsetSec) ? activeDeck.startMediaOffsetSec : 0;
+    const rate = Number.isFinite(activeDeck.playbackRate) ? activeDeck.playbackRate : 1.0;
+    const rawSec = baseOffset + (ctx.currentTime - activeDeck.startedAtCtxTime - smoothedLatency) * rate;
+    const clampedSec = Math.max(0, rawSec);
+    const prevReported = Number.isFinite(activeDeck.lastReportedTimeSec)
+      ? activeDeck.lastReportedTimeSec
+      : 0;
+    const monotonicSec = Math.max(prevReported, clampedSec);
+    const boundedSec = activeDeck.buffer
+      ? Math.min(activeDeck.buffer.duration, monotonicSec)
+      : monotonicSec;
+    activeDeck.lastReportedTimeSec = boundedSec;
+    return boundedSec;
   }
 
   function prepareStandby(filePath, muted) {
@@ -824,7 +1002,7 @@
       standbyDeck.muted = !!muted;
       return;
     }
-    standbyDeck = { filePath: n, buffer: null, source: null, gainNode: null, startedAtCtxTime: 0, pausedOffsetSec: 0, playing: false, completed: false, muted: !!muted };
+    standbyDeck = { filePath: n, buffer: null, source: null, gainNode: null, startedAtCtxTime: 0, pausedOffsetSec: 0, lastReportedTimeSec: 0, smoothedLatencySec: 0, playing: false, completed: false, muted: !!muted };
     loadAudioBuffer(n)
       .then((buf) => {
         if (standbyReqGen === gen && standbyDeck && standbyDeck.filePath === n) {
@@ -836,6 +1014,7 @@
 
   function activateStandby() {
     stopDeckSource(activeDeck);
+    releaseWakeLock();
     if (standbyDeck && standbyDeck.buffer) {
       activeDeck = standbyDeck;
       standbyDeck = null;
@@ -850,7 +1029,10 @@
     return false;
   }
 
+  let previewReqGen = 0;
+
   function stopPreviewClip() {
+    previewReqGen++;
     if (previewTimer) {
       clearTimeout(previewTimer);
       previewTimer = null;
@@ -867,11 +1049,13 @@
 
   function startPreviewClip(filePath, startSec, durationSec, onEnded) {
     stopPreviewClip();
+    const gen = previewReqGen;
     const ctx = ensureAudioContext();
     if (!ctx) { if (onEnded) onEnded(); return; }
     if (ctx.state === 'suspended') ctx.resume().catch(() => {});
     loadAudioBuffer(filePath)
       .then((buf) => {
+        if (gen !== previewReqGen) return;
         const src = ctx.createBufferSource();
         src.buffer = buf;
         src.connect(ctx.destination);
@@ -886,12 +1070,13 @@
         };
         src.start(0, offset, dur);
         previewTimer = setTimeout(() => {
+          if (gen !== previewReqGen) return;
           stopPreviewClip();
           if (onEnded) onEnded();
         }, Math.ceil((dur + 0.1) * 1000));
       })
       .catch(() => {
-        if (onEnded) onEnded();
+        if (gen === previewReqGen && onEnded) onEnded();
       });
   }
 
@@ -1091,11 +1276,10 @@
       const url = URL.createObjectURL(blob);
       const img = await new Promise((resolve, reject) => {
         const el = new Image();
-        el.onload = () => resolve(el);
-        el.onerror = reject;
+        el.onload = () => { URL.revokeObjectURL(url); resolve(el); };
+        el.onerror = (err) => { URL.revokeObjectURL(url); reject(err); };
         el.src = url;
       });
-      URL.revokeObjectURL(url);
 
       const maxDim = Math.max(img.naturalWidth || 1, img.naturalHeight || 1);
       const scale = maxDim > MAX_THUMB_PX ? MAX_THUMB_PX / maxDim : 1;
@@ -1179,77 +1363,615 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Audio File Picker
+  // Audio File Picker, Safe ZIP (.osz) Extractor & Drag-and-Drop
   // ---------------------------------------------------------------------------
+  const MAX_ZIP_SOURCE_BYTES = 100 * 1024 * 1024;
+  const MAX_ZIP_ENTRIES = 512;
+  const MAX_ZIP_UNCOMPRESSED_BYTES = 120 * 1024 * 1024;
+  const MAX_ZIP_ENTRY_BYTES = 80 * 1024 * 1024;
+  const MAX_CHART_FILE_BYTES = 4 * 1024 * 1024;
+  const MAX_COVER_FILE_BYTES = 8 * 1024 * 1024;
+
+  const AUDIO_EXT_SET = new Set(['mp3', 'flac', 'wav', 'ogg', 'm4a', 'aac', 'opus', 'aiff', 'aif']);
+  const CHART_EXT_SET = new Set(['osu', 'sm', 'ssc']);
+  const IMAGE_EXT_SET = new Set(['jpg', 'jpeg', 'png', 'webp']);
+
+  function isZipMagic(bytes) {
+    return bytes && bytes.byteLength >= 4 &&
+      bytes[0] === 0x50 && bytes[1] === 0x4B && bytes[2] === 0x03 && bytes[3] === 0x04;
+  }
+
+  function fileExtLower(name) {
+    const s = String(name || '');
+    const dot = s.lastIndexOf('.');
+    if (dot < 0 || dot === s.length - 1) return '';
+    return s.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8);
+  }
+
+  function baseNameLower(path) {
+    const s = String(path || '').replace(/\\/g, '/');
+    const slash = s.lastIndexOf('/');
+    return (slash >= 0 ? s.slice(slash + 1) : s).toLowerCase();
+  }
+
+  function sanitizeZipEntryPath(rawName) {
+    if (typeof rawName !== 'string' || !rawName || rawName.indexOf('\0') >= 0) {
+      throw new Error('Небезопасное имя файла в архиве');
+    }
+    const normalized = rawName.replace(/\\/g, '/');
+    if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+      throw new Error('Небезопасный путь в архиве (Zip Slip): ' + rawName);
+    }
+    const parts = normalized.split('/');
+    const clean = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        throw new Error('Небезопасный путь в архиве (Zip Slip): ' + rawName);
+      }
+      clean.push(part);
+    }
+    return clean.join('/');
+  }
+
+  async function inflateRawWithCap(compressedSlice, maxBytes) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Браузер не поддерживает DecompressionStream для распаковки .osz');
+    }
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    const writePromise = writer.write(compressedSlice).then(() => writer.close(), (err) => {
+      try { writer.abort(err); } catch {}
+      throw err;
+    });
+    writePromise.catch(() => {});
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            try { await reader.cancel(); } catch {}
+            throw new Error('Файл в архиве превышает допустимый размер');
+          }
+          chunks.push(value);
+        }
+      }
+      await writePromise;
+    } catch (err) {
+      try { await reader.cancel(); } catch {}
+      throw err;
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    return out;
+  }
+
+  function findZipEocdOffset(bytes) {
+    const minOffset = Math.max(0, bytes.byteLength - 65557);
+    for (let i = bytes.byteLength - 22; i >= minOffset; i--) {
+      if (bytes[i] === 0x50 && bytes[i + 1] === 0x4B && bytes[i + 2] === 0x05 && bytes[i + 3] === 0x06) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function parseOsuHintFilenames(text) {
+    let audio = '';
+    let bg = '';
+    let section = '';
+    const lines = String(text || '').split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line || line.startsWith('//')) continue;
+      if (line.startsWith('[') && line.endsWith(']')) {
+        section = line.slice(1, -1).toLowerCase();
+        continue;
+      }
+      if (section === 'general' && !audio) {
+        const m = /^audiofilename\s*:\s*(.+)$/i.exec(line);
+        if (m) audio = m[1].trim();
+      } else if (section === 'events' && !bg) {
+        const m = /^0\s*,\s*0\s*,\s*"([^"]+)"/.exec(line);
+        if (m) bg = m[1].trim();
+      }
+    }
+    return { audio, bg };
+  }
+
+  function parseStepManiaHintFilenames(text) {
+    let audio = '';
+    let bg = '';
+    const mMusic = /#MUSIC\s*:\s*([^;\r\n]+)/i.exec(text || '');
+    if (mMusic) audio = mMusic[1].trim();
+    const mJacket = /#JACKET\s*:\s*([^;\r\n]+)/i.exec(text || '');
+    if (mJacket) bg = mJacket[1].trim();
+    if (!bg) {
+      const mBg = /#BACKGROUND\s*:\s*([^;\r\n]+)/i.exec(text || '');
+      if (mBg) bg = mBg[1].trim();
+    }
+    return { audio, bg };
+  }
+
+  async function extractOszArchiveBytes(zipBytes) {
+    if (zipBytes.byteLength > MAX_ZIP_SOURCE_BYTES) {
+      throw new Error('Архив .osz превышает допустимый размер (100 МБ)');
+    }
+    const dv = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+    const eocdOff = findZipEocdOffset(zipBytes);
+    if (eocdOff < 0) {
+      throw new Error('Повреждённый или неподдерживаемый .osz/.zip архив');
+    }
+
+    const totalEntries = dv.getUint16(eocdOff + 10, true);
+    const cdSize = dv.getUint32(eocdOff + 12, true);
+    const cdOffset = dv.getUint32(eocdOff + 16, true);
+    if (totalEntries > MAX_ZIP_ENTRIES) {
+      throw new Error('В архиве слишком много файлов (максимум ' + MAX_ZIP_ENTRIES + ')');
+    }
+    if (cdOffset + cdSize > zipBytes.byteLength) {
+      throw new Error('Повреждённый каталог .osz/.zip архива');
+    }
+
+    const utf8 = new TextDecoder('utf-8');
+    const audioCandidates = [];
+    const chartCandidates = [];
+    const imageCandidates = [];
+    let totalUncompressed = 0;
+    let totalChartBytes = 0;
+    const MAX_TOTAL_CHART_BYTES = 16 * 1024 * 1024;
+
+    let pos = cdOffset;
+    const cdEnd = cdOffset + cdSize;
+    for (let idx = 0; idx < totalEntries; idx++) {
+      if (pos + 46 > cdEnd || dv.getUint32(pos, true) !== 0x02014b50) {
+        throw new Error('Повреждённая запись в .osz/.zip архиве');
+      }
+      const method = dv.getUint16(pos + 10, true);
+      const compSize = dv.getUint32(pos + 20, true);
+      const uncompSize = dv.getUint32(pos + 24, true);
+      const nameLen = dv.getUint16(pos + 28, true);
+      const extraLen = dv.getUint16(pos + 30, true);
+      const commentLen = dv.getUint16(pos + 32, true);
+      const localHdrOff = dv.getUint32(pos + 42, true);
+      const nameStart = pos + 46;
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > cdEnd) {
+        throw new Error('Повреждённое имя файла в архиве');
+      }
+      const rawName = utf8.decode(zipBytes.subarray(nameStart, nameEnd));
+      pos = nameEnd + extraLen + commentLen;
+
+      if (rawName.endsWith('/') || rawName.endsWith('\\')) continue;
+      const safePath = sanitizeZipEntryPath(rawName);
+      if (!safePath) continue;
+
+      const ext = fileExtLower(safePath);
+      const isAudio = AUDIO_EXT_SET.has(ext);
+      const isChart = CHART_EXT_SET.has(ext);
+      const isImage = IMAGE_EXT_SET.has(ext);
+      if (!isAudio && !isChart && !isImage) continue;
+
+      const remainingTotal = MAX_ZIP_UNCOMPRESSED_BYTES - totalUncompressed;
+      if (remainingTotal <= 0) {
+        throw new Error('Распакованный архив превышает допустимый размер');
+      }
+      const entryCap = isChart
+        ? Math.min(MAX_ZIP_ENTRY_BYTES, MAX_CHART_FILE_BYTES, Math.max(0, MAX_TOTAL_CHART_BYTES - totalChartBytes), remainingTotal)
+        : (isImage ? Math.min(MAX_ZIP_ENTRY_BYTES, MAX_COVER_FILE_BYTES, remainingTotal) : Math.min(MAX_ZIP_ENTRY_BYTES, remainingTotal));
+      if (entryCap <= 0) {
+        throw new Error('Файлы чартов в архиве превышают допустимый размер');
+      }
+
+      if (uncompSize > entryCap) {
+        throw new Error('Файл в архиве превышает допустимый размер: ' + safePath);
+      }
+      if (localHdrOff + 30 > zipBytes.byteLength || dv.getUint32(localHdrOff, true) !== 0x04034b50) {
+        throw new Error('Повреждённый заголовок файла в архиве: ' + safePath);
+      }
+      const lhNameLen = dv.getUint16(localHdrOff + 26, true);
+      const lhExtraLen = dv.getUint16(localHdrOff + 28, true);
+      const dataStart = localHdrOff + 30 + lhNameLen + lhExtraLen;
+      const dataEnd = dataStart + compSize;
+      if (dataEnd > zipBytes.byteLength) {
+        throw new Error('Файл в архиве обрезан: ' + safePath);
+      }
+
+      const compSlice = zipBytes.subarray(dataStart, dataEnd);
+      let entryBytes;
+      if (method === 0) {
+        if (compSlice.byteLength > entryCap) {
+          throw new Error('Файл в архиве превышает допустимый размер: ' + safePath);
+        }
+        entryBytes = new Uint8Array(compSlice);
+      } else if (method === 8) {
+        entryBytes = await inflateRawWithCap(compSlice, entryCap);
+      } else {
+        // Skip unsupported compression methods safely
+        continue;
+      }
+
+      totalUncompressed += entryBytes.byteLength;
+      if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        throw new Error('Распакованный архив превышает допустимый размер');
+      }
+
+      if (isAudio) {
+        audioCandidates.push({ path: safePath, ext, bytes: entryBytes });
+      } else if (isChart) {
+        totalChartBytes += entryBytes.byteLength;
+        chartCandidates.push({ name: baseNameLower(safePath) ? safePath.split('/').pop() : safePath, text: utf8.decode(entryBytes) });
+      } else if (isImage) {
+        imageCandidates.push({ path: safePath, bytes: entryBytes });
+      }
+    }
+
+    if (audioCandidates.length === 0) {
+      throw new Error('В архиве .osz не найден поддерживаемый аудиофайл');
+    }
+
+    // Collect hints from parsed chart headers
+    let hintAudio = '';
+    let hintBg = '';
+    for (let i = 0; i < chartCandidates.length; i++) {
+      const c = chartCandidates[i];
+      const ext = fileExtLower(c.name);
+      const h = ext === 'osu' ? parseOsuHintFilenames(c.text) : parseStepManiaHintFilenames(c.text);
+      if (!hintAudio && h.audio) hintAudio = baseNameLower(h.audio);
+      if (!hintBg && h.bg) hintBg = baseNameLower(h.bg);
+    }
+
+    let chosenAudio = null;
+    if (hintAudio) {
+      chosenAudio = audioCandidates.find((a) => baseNameLower(a.path) === hintAudio) || null;
+    }
+    if (!chosenAudio) {
+      chosenAudio = audioCandidates.reduce((best, cur) =>
+        (cur.bytes.byteLength > best.bytes.byteLength ? cur : best), audioCandidates[0]);
+    }
+
+    let chosenCover = null;
+    if (hintBg) {
+      chosenCover = imageCandidates.find((im) => baseNameLower(im.path) === hintBg) || null;
+    }
+    if (!chosenCover && imageCandidates.length > 0) {
+      chosenCover = imageCandidates.find((im) => /(cover|jacket|bg|background)/i.test(im.path)) || imageCandidates[0];
+    }
+
+    return {
+      audioBytes: chosenAudio.bytes,
+      audioExt: chosenAudio.ext || 'mp3',
+      externalChartFiles: chartCandidates,
+      coverBytes: chosenCover ? chosenCover.bytes : null,
+    };
+  }
+
+  async function stageFileObject(file, destTrackId, callback) {
+    let destPath = null;
+    try {
+      if (!file) {
+        callback(JSON.stringify({ status: 'cancelled' }), null, null, null, null);
+        return;
+      }
+      if (typeof file.size === 'number' && file.size > MAX_ZIP_SOURCE_BYTES) {
+        callback(JSON.stringify({ status: 'error', message: 'Файл превышает допустимый размер (100 МБ)' }), null, null, null, null);
+        return;
+      }
+      const rawBuf = new Uint8Array(await file.arrayBuffer());
+      if (rawBuf.byteLength === 0) {
+        callback(JSON.stringify({ status: 'error', message: 'Выбранный файл пуст' }), null, null, null, null);
+        return;
+      }
+      const rawExt = fileExtLower(file.name) || 'mp3';
+      if (CHART_EXT_SET.has(rawExt)) {
+        callback(JSON.stringify({
+          status: 'error',
+          message: 'Для импорта .osu/.sm/.ssc без аудио используйте архив .osz или .zip',
+        }), null, null, null, null);
+        return;
+      }
+
+      const isArchive = rawExt === 'osz' || rawExt === 'zip' || isZipMagic(rawBuf);
+      let audioBytes = rawBuf;
+      let audioExt = rawExt.slice(0, 6) || 'mp3';
+      let externalChartFiles = [];
+      let coverBytes = null;
+
+      if (isArchive) {
+        const bundle = await extractOszArchiveBytes(rawBuf);
+        audioBytes = bundle.audioBytes;
+        audioExt = bundle.audioExt.slice(0, 6) || 'mp3';
+        externalChartFiles = bundle.externalChartFiles;
+        coverBytes = bundle.coverBytes;
+      }
+
+      destPath = 'custom_tracks/' + destTrackId + '.' + audioExt;
+      const meta = parseAudioMetadata(audioBytes);
+      const effectiveCover = coverBytes || meta.cover;
+      const [artRes, pcmRes] = await Promise.all([
+        renderCoverArt(effectiveCover),
+        decodeToMono22050(audioBytes),
+      ]);
+      vfsWriteBytes(destPath, audioBytes);
+
+      const chartsJson = externalChartFiles.length > 0 ? JSON.stringify(externalChartFiles) : null;
+      callback(
+        JSON.stringify({
+          status: 'ok',
+          destPath,
+          displayName: file.name || ('track.' + audioExt),
+          title: meta.title || '',
+          artist: meta.artist || '',
+          sampleRate: pcmRes.sampleRate,
+          durationSec: pcmRes.durationSec,
+          isArchive,
+        }),
+        pcmRes.pcm,
+        artRes ? artRes.jpegBytes : null,
+        artRes ? artRes.argb : null,
+        chartsJson
+      );
+    } catch (err) {
+      try {
+        if (typeof destPath === 'string') vfsDelete(destPath);
+      } catch {}
+      callback(JSON.stringify({
+        status: 'error',
+        message: err && err.message ? err.message : 'Не удалось декодировать аудиофайл',
+      }), null, null, null, null);
+    }
+  }
+
   function pickAndStageAudioFile(destTrackId, callback) {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = 'audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aiff,.aif';
+    input.accept = 'audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus,.aiff,.aif,.osz,.zip,.osu,.sm,.ssc';
     input.style.position = 'fixed';
     input.style.left = '-9999px';
     document.body.appendChild(input);
 
     let finished = false;
-    const done = (json, pcm, jpeg, argb) => {
+    const done = (json, pcm, jpeg, argb, chartsJson) => {
       if (finished) return;
       finished = true;
       input.remove();
-      callback(json, pcm || null, jpeg || null, argb || null);
+      callback(json, pcm || null, jpeg || null, argb || null, chartsJson || null);
     };
 
     input.addEventListener('cancel', () => {
       done(JSON.stringify({ status: 'cancelled' }));
     });
 
-    input.addEventListener('change', async () => {
+    input.addEventListener('change', () => {
       const file = input.files && input.files[0];
       if (!file) {
         done(JSON.stringify({ status: 'cancelled' }));
         return;
       }
-      try {
-        const rawBuf = new Uint8Array(await file.arrayBuffer());
-        if (rawBuf.byteLength === 0) {
-          done(JSON.stringify({ status: 'error', message: 'Выбранный аудиофайл пуст' }));
-          return;
-        }
-        const rawExt = (file.name.includes('.') ? file.name.split('.').pop() : 'mp3')
-          .toLowerCase()
-          .replace(/[^a-z0-9]/g, '')
-          .slice(0, 6) || 'mp3';
-        const destPath = 'custom_tracks/' + destTrackId + '.' + rawExt;
-        vfsWriteBytes(destPath, rawBuf);
-
-        const meta = parseAudioMetadata(rawBuf);
-        const [artRes, pcmRes] = await Promise.all([
-          renderCoverArt(meta.cover),
-          decodeToMono22050(rawBuf),
-        ]);
-
-        done(
-          JSON.stringify({
-            status: 'ok',
-            destPath,
-            displayName: file.name,
-            title: meta.title || '',
-            artist: meta.artist || '',
-            sampleRate: pcmRes.sampleRate,
-            durationSec: pcmRes.durationSec,
-          }),
-          pcmRes.pcm,
-          artRes ? artRes.jpegBytes : null,
-          artRes ? artRes.argb : null
-        );
-      } catch (err) {
-        done(JSON.stringify({
-          status: 'error',
-          message: err && err.message ? err.message : 'Не удалось декодировать аудиофайл',
-        }));
-      }
+      stageFileObject(file, destTrackId, done);
     });
 
     input.click();
   }
+
+  function stageDroppedFile(file, destTrackId, callback) {
+    stageFileObject(file, destTrackId, callback);
+  }
+
+  // Global drag-and-drop overlay & callback
+  let fileDroppedCb = null;
+  let dragDepth = 0;
+
+  function setDropOverlayVisible(visible) {
+    const el = typeof document !== 'undefined' ? document.getElementById('dropOverlay') : null;
+    if (!el) return;
+    if (visible) el.classList.add('visible');
+    else el.classList.remove('visible');
+  }
+
+  function hasDraggedFiles(ev) {
+    if (!ev || !ev.dataTransfer || !ev.dataTransfer.types) return false;
+    const types = ev.dataTransfer.types;
+    for (let i = 0; i < types.length; i++) {
+      if (types[i] === 'Files') return true;
+    }
+    return false;
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('dragenter', (ev) => {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth++;
+      setDropOverlayVisible(true);
+    });
+    window.addEventListener('dragover', (ev) => {
+      if (!hasDraggedFiles(ev)) return;
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+      setDropOverlayVisible(true);
+    });
+    window.addEventListener('dragleave', (ev) => {
+      if (dragDepth > 0) dragDepth--;
+      if (dragDepth === 0 || (ev && ev.clientX <= 0 && ev.clientY <= 0)) {
+        dragDepth = 0;
+        setDropOverlayVisible(false);
+      }
+    });
+    window.addEventListener('dragend', () => {
+      dragDepth = 0;
+      setDropOverlayVisible(false);
+    });
+    window.addEventListener('blur', () => {
+      dragDepth = 0;
+      setDropOverlayVisible(false);
+    });
+    window.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      dragDepth = 0;
+      setDropOverlayVisible(false);
+      const files = ev.dataTransfer && ev.dataTransfer.files;
+      if (files && files.length > 0 && typeof fileDroppedCb === 'function') {
+        fileDroppedCb(files[0]);
+      }
+    });
+  }
+
+  function onFileDropped(cb) {
+    fileDroppedCb = typeof cb === 'function' ? cb : null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // MIR DSP Dedicated Web Worker Client
+  // ---------------------------------------------------------------------------
+  let mirReqCounter = 1;
+
+  function runMirDspWorker(pcmFloat32, sampleRate, emitBeatThisMel, onProgress, onDone) {
+    if (typeof Worker === 'undefined' || !pcmFloat32 || pcmFloat32.length === 0) {
+      if (onDone) onDone(false, null);
+      return;
+    }
+    let worker = null;
+    let settled = false;
+    let timer = null;
+    const requestId = mirReqCounter++;
+    const sr = Number(sampleRate) > 0 ? Number(sampleRate) : TARGET_SR;
+    const durationSec = pcmFloat32.length / sr;
+    const timeoutMs = Math.max(45000, Math.ceil(durationSec / 60) * 30000);
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (worker) {
+        try { worker.terminate(); } catch {}
+        worker = null;
+      }
+    };
+
+    const finish = (ok, payload) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (onDone) onDone(ok, payload || null);
+    };
+
+    try {
+      worker = new Worker('./mir-dsp-worker.js');
+    } catch {
+      finish(false, null);
+      return;
+    }
+
+    timer = setTimeout(() => {
+      finish(false, null);
+    }, timeoutMs);
+
+    worker.addEventListener('message', (ev) => {
+      const d = ev.data;
+      if (!d || (d.requestId && d.requestId !== requestId)) return;
+      if (d.type === 'progress') {
+        if (typeof onProgress === 'function' && Number.isFinite(d.p)) {
+          onProgress(Math.max(0, Math.min(1, d.p)));
+        }
+        return;
+      }
+      if (d.type === 'done' && d.ok) {
+        finish(true, d);
+      } else if (d.type === 'error' || d.ok === false) {
+        finish(false, null);
+      }
+    });
+
+    worker.addEventListener('error', () => {
+      finish(false, null);
+    });
+
+    try {
+      // Always clone into a fresh Float32Array so caller buffers are never detached on fallback
+      const copy = new Float32Array(pcmFloat32);
+      worker.postMessage(
+        {
+          type: 'analyze',
+          requestId,
+          pcmBuffer: copy.buffer,
+          sampleRate: sr,
+          emitBeatThisMel: !!emitBeatThisMel,
+        },
+        [copy.buffer]
+      );
+    } catch {
+      finish(false, null);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Service Worker Update Banner Registration
+  // ---------------------------------------------------------------------------
+  function initServiceWorkerUpdates() {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const hadController = !!navigator.serviceWorker.controller;
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || refreshing) return;
+      refreshing = true;
+      window.location.reload();
+    });
+
+    const showUpdateBanner = (waitingWorker) => {
+      const banner = document.getElementById('updateBanner');
+      const btn = document.getElementById('updateBannerBtn');
+      if (!banner || !btn || !waitingWorker) return;
+      banner.classList.add('visible');
+      btn.onclick = () => {
+        btn.disabled = true;
+        btn.textContent = 'Обновление…';
+        try {
+          waitingWorker.postMessage({ type: 'SKIP_WAITING' });
+        } catch {
+          window.location.reload();
+        }
+      };
+    };
+
+    const registerSw = () => {
+      navigator.serviceWorker.register('./sw.js', { scope: './' })
+        .then((reg) => {
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            showUpdateBanner(reg.waiting);
+          }
+          reg.addEventListener('updatefound', () => {
+            const installing = reg.installing;
+            if (!installing) return;
+            installing.addEventListener('statechange', () => {
+              if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+                showUpdateBanner(reg.waiting || installing);
+              }
+            });
+          });
+        })
+        .catch(() => {});
+    };
+
+    if (document.readyState === 'complete') {
+      registerSw();
+    } else {
+      window.addEventListener('load', registerSw, { once: true });
+    }
+  }
+
+  initServiceWorkerUpdates();
 
   // ---------------------------------------------------------------------------
   // ONNX Worker Client
@@ -1265,9 +1987,16 @@
       onnxWorker = new Worker('./onnx-worker.js');
       onnxWorker.addEventListener('message', (ev) => {
         const d = ev.data;
-        if (!d || d.type !== 'result') return;
+        if (!d) return;
         const entry = onnxPending.get(d.requestId);
         if (!entry) return;
+        if (d.type === 'progress') {
+          if (typeof entry.onProgress === 'function' && d.totalChunks > 0) {
+            entry.onProgress(d.doneChunks / d.totalChunks);
+          }
+          return;
+        }
+        if (d.type !== 'result') return;
         onnxPending.delete(d.requestId);
         clearTimeout(entry.timer);
         entry.callback(d);
@@ -1293,16 +2022,30 @@
       return;
     }
     const requestId = onnxReqCounter++;
-    const copy = new Float32Array(melFloat32);
+    const canTransferDirect =
+      melFloat32 instanceof Float32Array &&
+      melFloat32.byteOffset === 0 &&
+      melFloat32.byteLength === melFloat32.buffer.byteLength;
+    const payload = canTransferDirect ? melFloat32 : new Float32Array(melFloat32);
+    const timeoutMs = Math.max(120000, Math.ceil(numFrames / 1200) * 15000);
     const timer = setTimeout(() => {
       if (onnxPending.has(requestId)) {
         onnxPending.delete(requestId);
         callback(false, false, 0, null, null, null, null, null);
+        // Terminate hung singleton worker so future imports recover cleanly
+        for (const [, other] of onnxPending) {
+          clearTimeout(other.timer);
+          other.callback({ ok: false, error: 'ONNX worker timed out' });
+        }
+        onnxPending.clear();
+        try { onnxWorker && onnxWorker.terminate(); } catch {}
+        onnxWorker = null;
       }
-    }, 120000);
+    }, timeoutMs);
 
     onnxPending.set(requestId, {
       timer,
+      onProgress: null,
       callback: (res) => {
         if (!res || !res.ok) {
           callback(false, false, 0, null, null, null, null, null);
@@ -1322,8 +2065,8 @@
     });
 
     worker.postMessage(
-      { type: 'infer', requestId, melBuffer: copy.buffer, numFrames: numFrames | 0 },
-      [copy.buffer]
+      { type: 'infer', requestId, melBuffer: payload.buffer, numFrames: numFrames | 0 },
+      [payload.buffer]
     );
   }
 
@@ -1378,6 +2121,67 @@
     try { window.localStorage.removeItem(key); } catch {}
   }
 
+  function exportJsonDownload(filename, jsonStr) {
+    try {
+      const safeName = String(filename || 'keyfall-backup.json').replace(/[/\\?%*:|"<>]/g, '_');
+      const blob = new Blob([String(jsonStr != null ? jsonStr : '')], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = safeName;
+      a.style.position = 'fixed';
+      a.style.left = '-9999px';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try { a.remove(); } catch {}
+        try { URL.revokeObjectURL(url); } catch {}
+      }, 250);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function pickJsonText(callback) {
+    const cb = typeof callback === 'function' ? callback : () => {};
+    try {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.json,application/json,text/plain';
+      input.style.position = 'fixed';
+      input.style.left = '-9999px';
+      document.body.appendChild(input);
+
+      let finished = false;
+      const done = (text) => {
+        if (finished) return;
+        finished = true;
+        try { input.remove(); } catch {}
+        cb(text);
+      };
+
+      input.addEventListener('cancel', () => done(null));
+      input.addEventListener('change', async () => {
+        const file = input.files && input.files[0];
+        if (!file || file.size > 2 * 1024 * 1024) {
+          done(null);
+          return;
+        }
+        try {
+          const text = await file.text();
+          done(text);
+        } catch {
+          done(null);
+        }
+      });
+
+      input.click();
+    } catch {
+      cb(null);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Public Host Bridge
   // ---------------------------------------------------------------------------
@@ -1397,6 +2201,7 @@
     stopSynth: () => { sendSynthCmd({ t: 'clear' }); },
     getSynthSampleRate: () => synthSampleRate | 0,
     setSynthMuted: (m) => { synthMuted = !!m; sendSynthCmd({ t: 'mute', v: synthMuted }); },
+    setSynthTimbre: (id) => { sendSynthCmd({ t: 'timbre', v: id | 0 }); },
     playNote: (freqHz, gain, decayRate) => { unlockAudio(); sendSynthCmd({ t: 'note', f: freqHz, g: gain, d: decayRate }); },
     startSustained: (id, freqHz, gain, decayRate) => { unlockAudio(); sendSynthCmd({ t: 'sus_on', id: id | 0, f: freqHz, g: gain, d: decayRate }); },
     stopSustained: (id) => { sendSynthCmd({ t: 'sus_off', id: id | 0 }); },
@@ -1408,6 +2213,9 @@
 
     prepareTrack,
     startTrack,
+    setTrackMuted,
+    seekTrack,
+    setTrackRate,
     pauseTrack,
     resumeTrack,
     stopTrack,
@@ -1421,6 +2229,9 @@
     stopPreviewClip,
 
     pickAndStageAudioFile,
+    stageDroppedFile,
+    onFileDropped,
+    runMirDspWorker,
     decodeAudioFromVfs: async (filePath, callback) => {
       try {
         const raw = await idbGet(AUDIO_STORE, normPath(filePath));
@@ -1442,6 +2253,8 @@
     lsGet,
     lsSet,
     lsRemove,
+    exportJsonDownload,
+    pickJsonText,
     nowMs: () => Date.now(),
     perfNowMs: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
     currentMonth1Based: () => new Date().getMonth() + 1,

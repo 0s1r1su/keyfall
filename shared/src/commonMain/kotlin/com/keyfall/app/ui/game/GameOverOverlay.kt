@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +31,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,6 +47,7 @@ import com.keyfall.app.data.TrackRank
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GameOverReason
 import com.keyfall.app.game.GameplayModifier
+import com.keyfall.app.game.ScoreKeeper
 import com.keyfall.app.ui.theme.KeyfallTheme
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -85,6 +94,7 @@ fun GameOverOverlay(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 460.dp)
                 .padding(horizontal = 24.dp),
             shape = RoundedCornerShape(28.dp),
             color = colors.card,
@@ -101,6 +111,7 @@ fun GameOverOverlay(
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = colors.goldSoft,
+                        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.55f)),
                     ) {
                         Text(
                             text = "★  НОВЫЙ РЕКОРД",
@@ -182,7 +193,40 @@ fun GameOverOverlay(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                // Comparison with previous best record
+                if (!engine.isNewRecord && bestScoreBefore > engine.score) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val gapToRecord = bestScoreBefore - engine.score
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.surface,
+                        border = BorderStroke(1.dp, colors.hairline),
+                    ) {
+                        Text(
+                            text = "До рекорда: $gapToRecord",
+                            style = TextStyle(
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum",
+                                color = colors.textMuted,
+                            ),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                } else if (engine.isNewRecord && bestScoreBefore > 0 && engine.score > bestScoreBefore) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "+${engine.score - bestScoreBefore} к рекорду",
+                        style = TextStyle(
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                            color = colors.gold,
+                        ),
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
 
                 Row(
                     modifier = Modifier
@@ -196,6 +240,21 @@ fun GameOverOverlay(
                     StatCell(label = "ТОЧНОСТЬ", value = "$perfectPct%")
                 }
 
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surface, RoundedCornerShape(14.dp))
+                        .padding(vertical = 8.dp, horizontal = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    JudgmentCountCell(label = "PERFECT", value = engine.perfectHits, valueColor = colors.ok)
+                    JudgmentCountCell(label = "GREAT", value = engine.greatHits, valueColor = colors.accent)
+                    JudgmentCountCell(label = "GOOD", value = engine.goodHits, valueColor = colors.gold)
+                    JudgmentCountCell(label = "MISS", value = engine.missCount, valueColor = colors.error)
+                }
+
                 // FC / AP badges + Chill miss counter
                 if (engine.isAllPerfect || engine.isFullCombo || (engine.chillMode && engine.missCount > 0)) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -206,32 +265,52 @@ fun GameOverOverlay(
                         if (engine.isAllPerfect) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = colors.goldSoft,
-                                border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.55f)),
+                                color = Color.Transparent,
+                                border = BorderStroke(1.5.dp, Color(0xFFFEF08A).copy(alpha = 0.85f)),
+                                shadowElevation = 6.dp,
                             ) {
-                                Text(
-                                    text = "✦ ALL PERFECT (AP)",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Black,
-                                    letterSpacing = 0.8.sp,
-                                    color = colors.gold,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(Color(0xFFF59E0B), Color(0xFFFCD34D)),
+                                            )
+                                        )
+                                        .padding(horizontal = 15.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "✦  ALL PERFECT",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Black,
+                                        letterSpacing = 1.2.sp,
+                                        color = Color(0xFF1A1405),
+                                    )
+                                }
                             }
                         } else if (engine.isFullCombo) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = colors.okSoft,
-                                border = BorderStroke(1.dp, colors.ok.copy(alpha = 0.50f)),
+                                color = Color.Transparent,
+                                border = BorderStroke(1.5.dp, Color(0xFF6EE7B7).copy(alpha = 0.80f)),
+                                shadowElevation = 5.dp,
                             ) {
-                                Text(
-                                    text = "✓ FULL COMBO (FC)",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.8.sp,
-                                    color = colors.ok,
-                                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .background(
+                                            Brush.horizontalGradient(
+                                                colors = listOf(Color(0xFF047857), Color(0xFF0F9F6E)),
+                                            )
+                                        )
+                                        .padding(horizontal = 15.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "✓  FULL COMBO",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Black,
+                                        letterSpacing = 1.2.sp,
+                                        color = Color.White,
+                                    )
+                                }
                             }
                         }
                         if (engine.chillMode && engine.missCount > 0) {
@@ -347,6 +426,7 @@ fun GameOverOverlay(
                     HitErrorBarCard(
                         offsetsMs = offsets,
                         avgOffsetMs = engine.averageHitOffsetMs,
+                        isSniper = engine.hasSniperModifier,
                     )
                 }
 
@@ -361,7 +441,7 @@ fun GameOverOverlay(
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accent,
-                            contentColor = colors.buttonFg,
+                            contentColor = if (colors.accent.luminance() > 0.45f) Color(0xFF0A0F1A) else Color.White,
                         ),
                     ) {
                         Text(
@@ -402,10 +482,13 @@ fun GameOverOverlay(
     }
 }
 
+private const val HIST_BINS = 31 // -150..+150 ms in 10 ms bins centered on 0 ms
+
 @Composable
 private fun HitErrorBarCard(
     offsetsMs: List<Float>,
     avgOffsetMs: Float,
+    isSniper: Boolean = false,
 ) {
     val colors = KeyfallTheme.colors
     val roundedAvg = avgOffsetMs.roundToInt()
@@ -414,6 +497,34 @@ private fun HitErrorBarCard(
         roundedAvg < 0 -> "Среднее: ${roundedAvg} мс (рано)"
         else -> "Среднее: +${roundedAvg} мс (поздно)"
     }
+    val perfectMs = if (isSniper) ScoreKeeper.PERFECT_THRESHOLD_MS_SNIPER else ScoreKeeper.PERFECT_THRESHOLD_MS
+    val greatMs = if (isSniper) ScoreKeeper.GREAT_THRESHOLD_MS_SNIPER else ScoreKeeper.GREAT_THRESHOLD_MS
+    val smoothedBins = remember(offsetsMs) {
+        val raw = FloatArray(HIST_BINS)
+        val halfSpan = HIST_BINS / 2
+        for (i in offsetsMs.indices) {
+            val ms = offsetsMs[i].coerceIn(-150f, 150f)
+            val idx = ((ms / 10f) + halfSpan).roundToInt().coerceIn(0, HIST_BINS - 1)
+            raw[idx] += 1f
+        }
+        val smooth = FloatArray(HIST_BINS)
+        var maxVal = 0f
+        for (i in 0 until HIST_BINS) {
+            val left = if (i > 0) raw[i - 1] else raw[i] * 0.5f
+            val right = if (i < HIST_BINS - 1) raw[i + 1] else raw[i] * 0.5f
+            val v = left * 0.22f + raw[i] * 0.56f + right * 0.22f
+            smooth[i] = v
+            if (v > maxVal) maxVal = v
+        }
+        if (maxVal > 0f) {
+            for (i in 0 until HIST_BINS) {
+                smooth[i] /= maxVal
+            }
+        }
+        smooth
+    }
+    val curvePath = remember { Path() }
+    val fillPath = remember { Path() }
 
     Column(
         modifier = Modifier
@@ -448,56 +559,121 @@ private fun HitErrorBarCard(
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(20.dp),
+                .height(48.dp),
         ) {
             val w = size.width
             val h = size.height
             val centerX = w * 0.5f
+            val baselineY = h - 4.dp.toPx()
+            val maxBarH = (baselineY - 4.dp.toPx()).coerceAtLeast(8f)
+            val cornerR = CornerRadius(6.dp.toPx(), 6.dp.toPx())
 
-            // Base scale bar
+            // Base scale frame
             drawRoundRect(
                 color = colors.card,
-                topLeft = Offset(0f, h * 0.25f),
-                size = Size(w, h * 0.50f),
-                cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                topLeft = Offset.Zero,
+                size = Size(w, h),
+                cornerRadius = cornerR,
             )
-            // Tight perfect zone band (+/- 40ms)
-            val perfectHalfW = (40f / 150f) * (w * 0.5f)
+            // GREAT band
+            val greatHalfW = (greatMs / 150f) * (w * 0.5f)
             drawRect(
-                color = colors.ok.copy(alpha = 0.20f),
-                topLeft = Offset(centerX - perfectHalfW, h * 0.25f),
-                size = Size(perfectHalfW * 2f, h * 0.50f),
+                color = colors.accent.copy(alpha = 0.08f),
+                topLeft = Offset(centerX - greatHalfW, 0f),
+                size = Size(greatHalfW * 2f, h),
             )
-            // Center 0ms line
+            // PERFECT band
+            val perfectHalfW = (perfectMs / 150f) * (w * 0.5f)
+            drawRect(
+                color = colors.ok.copy(alpha = 0.16f),
+                topLeft = Offset(centerX - perfectHalfW, 0f),
+                size = Size(perfectHalfW * 2f, h),
+            )
+            // Baseline
             drawLine(
-                color = colors.ok,
-                start = Offset(centerX, 1.dp.toPx()),
-                end = Offset(centerX, h - 1.dp.toPx()),
-                strokeWidth = 1.8.dp.toPx(),
+                color = colors.hairline,
+                start = Offset(0f, baselineY),
+                end = Offset(w, baselineY),
+                strokeWidth = 1.dp.toPx(),
             )
-            // Hit ticks
-            val tickStroke = 1.8.dp.toPx()
-            for (i in offsetsMs.indices) {
-                val ms = offsetsMs[i].coerceIn(-150f, 150f)
-                val x = ((ms / 150f) * 0.5f + 0.5f) * w
-                val dotColor = when {
-                    abs(ms) <= 40f -> colors.ok
-                    ms < 0f -> colors.accent
+
+            // Smoothed histogram bars
+            val slotW = w / HIST_BINS
+            val barW = (slotW * 0.72f).coerceAtLeast(2f)
+            val barGap = (slotW - barW) * 0.5f
+            val barCr = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+            val halfSpan = HIST_BINS / 2
+            for (i in 0 until HIST_BINS) {
+                val frac = smoothedBins[i]
+                if (frac <= 0.01f) continue
+                val binCenterMs = (i - halfSpan) * 10f
+                val barColor = when {
+                    abs(binCenterMs) <= perfectMs -> colors.ok
+                    binCenterMs < 0f -> colors.accent
                     else -> colors.gold
                 }
-                drawLine(
-                    color = dotColor.copy(alpha = 0.72f),
-                    start = Offset(x, h * 0.22f),
-                    end = Offset(x, h * 0.78f),
-                    strokeWidth = tickStroke,
+                val bh = (frac * maxBarH).coerceAtLeast(2.dp.toPx())
+                drawRoundRect(
+                    color = barColor.copy(alpha = 0.50f),
+                    topLeft = Offset(i * slotW + barGap, baselineY - bh),
+                    size = Size(barW, bh),
+                    cornerRadius = barCr,
                 )
             }
-            // Average triangle/marker line
+
+            // Smooth density envelope curve
+            curvePath.rewind()
+            fillPath.rewind()
+            val firstX = slotW * 0.5f
+            val firstY = baselineY - smoothedBins[0] * maxBarH
+            curvePath.moveTo(firstX, firstY)
+            fillPath.moveTo(firstX, baselineY)
+            fillPath.lineTo(firstX, firstY)
+            for (i in 1 until HIST_BINS) {
+                val px = (i - 0.5f) * slotW
+                val py = baselineY - smoothedBins[i - 1] * maxBarH
+                val cx = (i + 0.5f) * slotW
+                val cy = baselineY - smoothedBins[i] * maxBarH
+                val midX = (px + cx) * 0.5f
+                curvePath.cubicTo(midX, py, midX, cy, cx, cy)
+                fillPath.cubicTo(midX, py, midX, cy, cx, cy)
+            }
+            fillPath.lineTo((HIST_BINS - 0.5f) * slotW, baselineY)
+            fillPath.close()
+            drawPath(
+                path = fillPath,
+                color = colors.ok.copy(alpha = 0.14f),
+            )
+            drawPath(
+                path = curvePath,
+                color = colors.textPrimary.copy(alpha = 0.65f),
+                style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+
+            // Center 0ms line
+            drawLine(
+                color = colors.ok.copy(alpha = 0.85f),
+                start = Offset(centerX, 2.dp.toPx()),
+                end = Offset(centerX, baselineY),
+                strokeWidth = 1.5.dp.toPx(),
+            )
+            // Average marker line + ringed dot
             val avgX = ((avgOffsetMs.coerceIn(-150f, 150f) / 150f) * 0.5f + 0.5f) * w
+            drawLine(
+                color = colors.textPrimary.copy(alpha = 0.85f),
+                start = Offset(avgX, 2.dp.toPx()),
+                end = Offset(avgX, baselineY),
+                strokeWidth = 1.6.dp.toPx(),
+            )
+            drawCircle(
+                color = colors.card,
+                radius = 4.6.dp.toPx(),
+                center = Offset(avgX, baselineY - maxBarH * 0.5f),
+            )
             drawCircle(
                 color = colors.textPrimary,
-                radius = 3.2.dp.toPx(),
-                center = Offset(avgX, h * 0.5f),
+                radius = 3.0.dp.toPx(),
+                center = Offset(avgX, baselineY - maxBarH * 0.5f),
             )
         }
         Spacer(modifier = Modifier.height(5.dp))
@@ -507,6 +683,34 @@ private fun HitErrorBarCard(
             fontWeight = FontWeight.SemiBold,
             color = colors.textMuted,
             modifier = Modifier.align(Alignment.CenterHorizontally),
+        )
+    }
+}
+
+@Composable
+private fun JudgmentCountCell(
+    label: String,
+    value: Int,
+    valueColor: androidx.compose.ui.graphics.Color,
+) {
+    val colors = KeyfallTheme.colors
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = "$value",
+            style = TextStyle(
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+                color = valueColor,
+            ),
+        )
+        Spacer(modifier = Modifier.height(1.dp))
+        Text(
+            text = label,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.7.sp,
+            color = colors.textLight,
         )
     }
 }

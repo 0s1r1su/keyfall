@@ -1,4 +1,7 @@
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@file:OptIn(
+    androidx.compose.ui.ExperimentalComposeUiApi::class,
+    kotlin.js.ExperimentalWasmJsInterop::class,
+)
 
 package com.keyfall.app
 
@@ -38,16 +41,10 @@ fun main() {
         val regDeferred = async { WebHost.fetchBinary("./fonts/NotoSans-Regular.ttf") }
         val medDeferred = async { WebHost.fetchBinary("./fonts/NotoSans-Medium.ttf") }
         val boldDeferred = async { WebHost.fetchBinary("./fonts/NotoSans-Bold.ttf") }
-        val monoDeferred = async { WebHost.fetchBinary("./fonts/NotoSansMono-Regular.ttf") }
-        val sym1Deferred = async { WebHost.fetchBinary("./fonts/NotoSansSymbols-Regular.ttf") }
-        val sym2Deferred = async { WebHost.fetchBinary("./fonts/NotoSansSymbols2-Regular.ttf") }
 
         val regBytes = regDeferred.await()
         val medBytes = medDeferred.await()
         val boldBytes = boldDeferred.await()
-        val monoBytes = monoDeferred.await()
-        val sym1Bytes = sym1Deferred.await()
-        val sym2Bytes = sym2Deferred.await()
 
         val initialFontFamily = buildList {
             if (regBytes != null) add(Font("NotoSans-Regular", regBytes, FontWeight.Normal, FontStyle.Normal))
@@ -56,36 +53,39 @@ fun main() {
             if (regBytes != null) add(Font("NotoSans-SemiBold", medBytes ?: regBytes, FontWeight.SemiBold, FontStyle.Normal))
         }.takeIf { it.isNotEmpty() }?.let { FontFamily(it) }
 
-        val fallbackFamilies = buildList {
-            if (monoBytes != null) add(FontFamily(Font("NotoSansMono-Regular", monoBytes, FontWeight.Normal, FontStyle.Normal)))
-            if (sym1Bytes != null) add(FontFamily(Font("NotoSansSymbols-Regular", sym1Bytes, FontWeight.Normal, FontStyle.Normal)))
-            if (sym2Bytes != null) add(FontFamily(Font("NotoSansSymbols2-Regular", sym2Bytes, FontWeight.Normal, FontStyle.Normal)))
-        }
-
         ComposeViewport(viewportContainerId = "appContainer") {
             val fontResolver = LocalFontFamilyResolver.current
-            var emojiLoaded by remember { mutableStateOf(false) }
+            var fallbackFontsLoaded by remember { mutableStateOf(false) }
 
             LaunchedEffect(Unit) {
                 if (initialFontFamily != null) {
                     runCatching { fontResolver.preload(initialFontFamily) }
                 }
-                for (ff in fallbackFamilies) {
-                    runCatching { fontResolver.preload(ff) }
-                }
                 withFrameNanos { }
                 WebHost.notifyAppReady()
 
-                // Async load Twemoji color emoji font after first frame so startup stays instant
-                if (!emojiLoaded) {
-                    val emojiBytes = WebHost.fetchBinary("./fonts/twemoji.ttf")
-                    if (emojiBytes != null) {
-                        val emojiFamily = FontFamily(
-                            Font("Twemoji", emojiBytes, FontWeight.Normal, FontStyle.Normal),
-                        )
-                        runCatching { fontResolver.preload(emojiFamily) }
+                // Lazy-load heavy fallback and emoji fonts after first frame for fast PWA boot
+                if (!fallbackFontsLoaded) {
+                    val monoDeferred = async { WebHost.fetchBinary("./fonts/NotoSansMono-Regular.ttf") }
+                    val sym1Deferred = async { WebHost.fetchBinary("./fonts/NotoSansSymbols-Regular.ttf") }
+                    val sym2Deferred = async { WebHost.fetchBinary("./fonts/NotoSansSymbols2-Regular.ttf") }
+                    val emojiDeferred = async { WebHost.fetchBinary("./fonts/twemoji.ttf") }
+
+                    val monoBytes = monoDeferred.await()
+                    val sym1Bytes = sym1Deferred.await()
+                    val sym2Bytes = sym2Deferred.await()
+                    val emojiBytes = emojiDeferred.await()
+
+                    val deferredFamilies = buildList {
+                        if (monoBytes != null) add(FontFamily(Font("NotoSansMono-Regular", monoBytes, FontWeight.Normal, FontStyle.Normal)))
+                        if (sym1Bytes != null) add(FontFamily(Font("NotoSansSymbols-Regular", sym1Bytes, FontWeight.Normal, FontStyle.Normal)))
+                        if (sym2Bytes != null) add(FontFamily(Font("NotoSansSymbols2-Regular", sym2Bytes, FontWeight.Normal, FontStyle.Normal)))
+                        if (emojiBytes != null) add(FontFamily(Font("Twemoji", emojiBytes, FontWeight.Normal, FontStyle.Normal)))
                     }
-                    emojiLoaded = true
+                    for (ff in deferredFamilies) {
+                        runCatching { fontResolver.preload(ff) }
+                    }
+                    fallbackFontsLoaded = true
                 }
             }
 
@@ -93,7 +93,11 @@ fun main() {
             val uiState by holder.uiState.collectAsState()
 
             DisposableEffect(holder) {
-                onDispose { holder.dispose() }
+                WebHost.onFileDropped { file -> holder.importDroppedFile(file) }
+                onDispose {
+                    WebHost.onFileDropped(null)
+                    holder.dispose()
+                }
             }
 
             CompositionLocalProvider(LocalAppFontFamily provides initialFontFamily) {
@@ -113,6 +117,16 @@ fun main() {
                             onPlayCalibrationTick = { holder.playCalibrationTick() },
                             onToggleSound = { holder.toggleSound() },
                             onToggleHaptics = { holder.toggleHaptics() },
+                            onToggleHitSounds = { holder.toggleHitSounds() },
+                            onToggleReduceMotion = { holder.toggleReduceMotion() },
+                            onTogglePerspective25D = { holder.togglePerspective25D() },
+                            onSelectTimbreIndex = { holder.setSynthTimbreIndex(it) },
+                            onChangeLaneKeys = { holder.setLaneKeys(it) },
+                            onExportBackup = { holder.exportBackup() },
+                            onImportBackup = { holder.importBackup() },
+                            onStartPractice = { track, practiceConfig, speed, diff, modifiers ->
+                                holder.launchPracticeTrack(track, practiceConfig, speed, diff, modifiers)
+                            },
                             onToggleTheme = { holder.toggleTheme() },
                             onCycleQuickGameTheme = { holder.cycleQuickGameTheme() },
                             onSetGameTheme = { holder.setGameTheme(it) },
@@ -171,6 +185,8 @@ fun main() {
                             engine = engine,
                             bestScoreBefore = bestScoreBefore,
                             gameTheme = uiState.gameTheme,
+                            perspective25D = uiState.perspective25D,
+                            laneKeys = uiState.laneKeys,
                             onChangeGameTheme = { holder.setGameTheme(it) },
                             onExitToMenu = { holder.exitGameToMenu() },
                         )

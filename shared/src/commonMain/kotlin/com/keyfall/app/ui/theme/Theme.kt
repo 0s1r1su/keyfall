@@ -98,11 +98,19 @@ fun KeyfallTheme(
     )
     val baseScheme = if (darkTheme) ClassicPlusDarkScheme else ClassicPlusLightScheme
     val materialScheme = baseScheme.copy(
+        primary = palette.buttonBg,
+        onPrimary = palette.buttonFg,
         secondary = palette.accent,
+        onSecondary = if (gameTheme == GameTheme.CYBER_NEON && darkTheme) CyberNightBg else Color.White,
+        tertiary = palette.gold,
         background = palette.bg,
+        onBackground = palette.textPrimary,
         surface = palette.card,
+        onSurface = palette.textPrimary,
         surfaceVariant = palette.surface,
+        onSurfaceVariant = palette.textMuted,
         outline = palette.hairline,
+        error = palette.error,
     )
 
     val appFont = LocalAppFontFamily.current

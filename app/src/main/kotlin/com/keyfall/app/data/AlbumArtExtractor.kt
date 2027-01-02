@@ -26,7 +26,14 @@ object AlbumArtExtractor {
         }
 
         val embeddedBytes = readEmbeddedPictureBytes(audioFile) ?: return null
-        val bitmap = decodeScaledBitmap(embeddedBytes, AlbumArtMath.MAX_THUMB_PX) ?: return null
+        return cacheFromImageBytes(audioFile, embeddedBytes)
+    }
+
+    fun cacheFromImageBytes(audioFile: File, imageBytes: ByteArray): ExtractedAlbumArt? {
+        if (imageBytes.size < 16) return null
+        val artFile = artCacheFileFor(audioFile.absolutePath)
+        val palFile = paletteCacheFileFor(audioFile.absolutePath)
+        val bitmap = decodeScaledBitmap(imageBytes, AlbumArtMath.MAX_THUMB_PX) ?: return null
         return try {
             artFile.parentFile?.mkdirs()
             FileOutputStream(artFile).use { fos ->

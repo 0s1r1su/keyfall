@@ -306,7 +306,6 @@ object PureKotlinMirDsp {
         private val rawSfmRing = FloatArray(AUX_RING_SIZE)
 
         // Previous-frame SuperFlux state
-        private val prevP = FloatArray(MEL_BANDS)
         private val prevHR = FloatArray(MEL_BANDS)
         private val prevShort0 = FloatArray(3)
         private val prevShort1 = FloatArray(3)
@@ -880,7 +879,6 @@ object PureKotlinMirDsp {
                 oMelody = sumMel / (melodyEnd - melodyStart).toFloat() + 0.25f * hRatio * hcdf
             }
 
-            currP.copyInto(prevP, 0, 0, MEL_BANDS)
             currHR.copyInto(prevHR, 0, 0, MEL_BANDS)
             prevShort1.copyInto(prevShort2, 0, 0, 3)
             prevShort0.copyInto(prevShort1, 0, 0, 3)

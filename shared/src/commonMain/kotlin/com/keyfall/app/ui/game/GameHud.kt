@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import com.keyfall.app.game.GameEngine
 import com.keyfall.app.game.GamePhase
 import com.keyfall.app.game.GameplayModifier
+import com.keyfall.app.game.ScoreKeeper
 import com.keyfall.app.ui.theme.KeyfallTheme
 import com.keyfall.app.util.format2f
 import kotlin.math.roundToInt
@@ -110,6 +111,32 @@ fun GameTopHud(
                                     }
                                 }
                             }
+                            val pc = engine.practiceConfig
+                            if (pc != null) {
+                                val w = size.width
+                                val h = size.height
+                                val aX = pc.startFrac.coerceIn(0f, 1f) * w
+                                val bX = pc.endFrac.coerceIn(0f, 1f) * w
+                                val segW = (bX - aX).coerceAtLeast(0f)
+                                if (segW > 0.5f) {
+                                    drawRect(
+                                        color = colors.accent.copy(alpha = 0.34f),
+                                        topLeft = Offset(aX, 0f),
+                                        size = Size(segW, h),
+                                    )
+                                    val markerW = 2.dp.toPx()
+                                    drawRect(
+                                        color = colors.accent,
+                                        topLeft = Offset((aX - markerW * 0.5f).coerceIn(0f, (w - markerW).coerceAtLeast(0f)), 0f),
+                                        size = Size(markerW, h),
+                                    )
+                                    drawRect(
+                                        color = colors.accent,
+                                        topLeft = Offset((bX - markerW * 0.5f).coerceIn(0f, (w - markerW).coerceAtLeast(0f)), 0f),
+                                        size = Size(markerW, h),
+                                    )
+                                }
+                            }
                         }
                 ) {
                     Box(
@@ -150,10 +177,14 @@ fun GameTopHud(
         }
         val showStatusRow = engine.isPlaylistMode ||
             engine.chillMode ||
+            engine.isPracticeMode ||
             engine.shieldCharges > 0 ||
-            engine.isDropRush ||
             modIcons.isNotEmpty()
-        if (showStatusRow) {
+        AnimatedVisibility(
+            visible = showStatusRow,
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -201,6 +232,46 @@ fun GameTopHud(
                         )
                     }
                 }
+                if (engine.isPracticeMode) {
+                    val pc = engine.practiceConfig
+                    val tempoTag = if (pc != null && kotlin.math.abs(pc.audioTempoMultiplier - 1.0f) > 0.01f) {
+                        " · ${format2f(pc.audioTempoMultiplier).trimEnd('0').trimEnd('.')}×"
+                    } else {
+                        ""
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = colors.accentSoft.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                    ) {
+                        Text(
+                            text = "🎯 A–B · #${engine.practiceLoopCount}$tempoTag",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.5.sp,
+                            color = colors.accent,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (engine.isAutoPlay) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.goldSoft.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.55f)),
+                        ) {
+                            Text(
+                                text = "👁 АВТО",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
+                                color = colors.gold,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
                 if (engine.shieldCharges > 0) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
@@ -213,23 +284,6 @@ fun GameTopHud(
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.6.sp,
                             color = colors.accent,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-                if (engine.isDropRush) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = colors.goldSoft.copy(alpha = 0.96f),
-                        border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.65f)),
-                    ) {
-                        Text(
-                            text = "🔥 DROP RUSH",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 0.6.sp,
-                            color = colors.gold,
                             maxLines = 1,
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         )
@@ -320,6 +374,12 @@ fun GameTopHud(
                     }
                 }
                 if (engine.phase == GamePhase.PLAYING && (engine.feverBarProgress > 0.01f || engine.isFever)) {
+                    val feverBarFrac = when {
+                        engine.multiplier >= 4 -> 1f
+                        engine.isFever -> ((engine.combo - ScoreKeeper.FEVER_THRESHOLD).coerceAtLeast(0) /
+                            ScoreKeeper.FEVER_THRESHOLD.toFloat()).coerceIn(0f, 1f)
+                        else -> engine.feverBarProgress.coerceIn(0f, 1f)
+                    }
                     Box(
                         modifier = Modifier
                             .padding(top = 5.dp)
@@ -328,7 +388,7 @@ fun GameTopHud(
                     ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(if (engine.isFever) 1f else engine.feverBarProgress.coerceIn(0f, 1f))
+                                .fillMaxWidth(feverBarFrac)
                                 .height(3.dp)
                                 .background(
                                     color = if (engine.isFever) colors.gold else colors.accent,
@@ -374,6 +434,7 @@ fun GameSpeedBanner(
     val colors = KeyfallTheme.colors
     val hasStatusRow = engine.isPlaylistMode ||
         engine.chillMode ||
+        engine.isPracticeMode ||
         engine.shieldCharges > 0 ||
         engine.isDropRush ||
         engine.activeModifiers.any { it != GameplayModifier.SHIELD }
@@ -403,6 +464,7 @@ fun GameSpeedBanner(
 fun GameReadyHintPill(
     visible: Boolean,
     isPlaylistMode: Boolean,
+    hasExtraStatusRow: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = KeyfallTheme.colors
@@ -412,7 +474,7 @@ fun GameReadyHintPill(
         exit = fadeOut(),
         modifier = modifier
             .statusBarsPadding()
-            .padding(top = if (isPlaylistMode) 166.dp else 142.dp),
+            .padding(top = if (isPlaylistMode || hasExtraStatusRow) 174.dp else 146.dp),
     ) {
         Surface(
             shape = RoundedCornerShape(999.dp),

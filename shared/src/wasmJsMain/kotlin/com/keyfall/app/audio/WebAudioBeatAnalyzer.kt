@@ -31,22 +31,36 @@ object WebAudioBeatAnalyzer {
     ): KfMirData {
         val tStartNs = nanoTime()
         val sr = sampleRate.coerceAtLeast(8000)
-        val session = PureKotlinMirDsp.Session(sr, emitBeatThisMel = useProMl)
 
-        val total = pcmMono.size
-        var offset = 0
-        while (offset < total) {
-            val n = minOf(DSP_CHUNK_SAMPLES, total - offset)
-            session.pushPcm(pcmMono, offset, n)
-            offset += n
-            val p = if (total > 0) offset.toFloat() / total.toFloat() else 1f
-            onProgress(p * 0.65f)
-            if (offset < total) {
-                WebHost.yieldToMain()
-            }
+        val workerFeatures = try {
+            WebHost.runMirDspWorker(
+                pcmMono = pcmMono,
+                sampleRate = sr,
+                emitBeatThisMel = useProMl,
+            ) { p -> onProgress(p * 0.68f) }
+        } catch (e: Throwable) {
+            AppLog.w(TAG, "MIR DSP web worker failed; falling back to PureKotlinMirDsp", e)
+            null
         }
 
-        val features = session.finish()
+        val features = if (workerFeatures != null && workerFeatures.frameCount > 0) {
+            workerFeatures
+        } else {
+            val session = PureKotlinMirDsp.Session(sr, emitBeatThisMel = useProMl)
+            val total = pcmMono.size
+            var offset = 0
+            while (offset < total) {
+                val n = minOf(DSP_CHUNK_SAMPLES, total - offset)
+                session.pushPcm(pcmMono, offset, n)
+                offset += n
+                val p = if (total > 0) offset.toFloat() / total.toFloat() else 1f
+                onProgress(p * 0.68f)
+                if (offset < total) {
+                    WebHost.yieldToMain()
+                }
+            }
+            session.finish()
+        }
         onProgress(0.72f)
         WebHost.yieldToMain()
 

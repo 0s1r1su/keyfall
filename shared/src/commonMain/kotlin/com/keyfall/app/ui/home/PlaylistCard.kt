@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,6 +35,7 @@ import com.keyfall.app.ui.theme.KeyfallTheme
 import com.keyfall.app.util.format1f
 import com.keyfall.app.util.formatDurationMmSs
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaylistCard(
     playlist: CustomPlaylist,
@@ -49,8 +52,6 @@ fun PlaylistCard(
     val canPlay = resolvedTracks.isNotEmpty()
     val totalSec = resolvedTracks.sumOf { it.durationSec.toDouble() }.toInt()
     val durationLabel = if (totalSec > 0) {
-        val m = totalSec / 60
-        val s = totalSec % 60
         formatDurationMmSs(totalSec)
     } else {
         null
@@ -74,9 +75,10 @@ fun PlaylistCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    itemVerticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
@@ -146,12 +148,13 @@ fun PlaylistCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
+                val countLabel = pluralizeTracks(resolvedTracks.size)
                 val infoText = if (!canPlay) {
                     "Нет доступных треков"
                 } else if (durationLabel != null) {
-                    "${resolvedTracks.size} трек(а/ов) · $durationLabel"
+                    "$countLabel · $durationLabel"
                 } else {
-                    "${resolvedTracks.size} трек(а/ов)"
+                    countLabel
                 }
                 Text(
                     text = infoText,
@@ -174,12 +177,12 @@ fun PlaylistCard(
                         shape = CircleShape,
                         color = colors.surface,
                         border = BorderStroke(1.dp, colors.hairline),
-                        modifier = Modifier.size(34.dp),
+                        modifier = Modifier.size(40.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = "✎",
-                                fontSize = 14.sp,
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = colors.textPrimary,
                             )
@@ -190,12 +193,12 @@ fun PlaylistCard(
                         onClick = onDelete,
                         shape = CircleShape,
                         color = colors.errorSoft,
-                        modifier = Modifier.size(34.dp),
+                        modifier = Modifier.size(40.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
                                 text = "✕",
-                                fontSize = 12.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = colors.error,
                             )
@@ -236,4 +239,16 @@ fun PlaylistCard(
             }
         }
     }
+}
+
+private fun pluralizeTracks(count: Int): String {
+    val mod100 = count % 100
+    val mod10 = count % 10
+    val word = when {
+        mod100 in 11..14 -> "треков"
+        mod10 == 1 -> "трек"
+        mod10 in 2..4 -> "трека"
+        else -> "треков"
+    }
+    return "$count $word"
 }

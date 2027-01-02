@@ -6,9 +6,10 @@ import com.keyfall.app.data.AlbumPalette
 import com.keyfall.app.util.currentMonth1Based
 
 enum class GameTheme(val label: String, val shortLabel: String) {
-    NEON("Неон", "Неон"),
+    NEON("Классика+", "Классика+"),
     WINTER_HOLIDAY("Зимняя сказка", "Зима"),
     ALBUM_ADAPTIVE("Обложка трека", "Обложка"),
+    CYBER_NEON("Неон Cyber", "Cyber"),
 }
 
 fun defaultGameThemeForMonth(month1Based: Int): GameTheme =
@@ -95,6 +96,46 @@ val WinterNightCrimson = Color(0xFFFB7185)
 val WinterNightCrimsonSoft = Color(0xFF3E1924)
 val WinterNightPine = Color(0xFF34D399)
 val WinterNightPineSoft = Color(0xFF10362B)
+
+// Cyber Neon Palette (Deep Stage, Neon Cyan, Magenta & Cyber Gold)
+val CyberCyan = Color(0xFF00E5FF)
+val CyberMagenta = Color(0xFFFF2E93)
+val CyberGold = Color(0xFFFFC400)
+
+val CyberNightBg = Color(0xFF070812)
+val CyberNightSurface = Color(0xFF0D1021)
+val CyberNightCard = Color(0xFF12172E)
+val CyberNightHairline = Color(0xFF23325C)
+val CyberNightTextPrimary = Color(0xFFF2F8FF)
+val CyberNightTextMuted = Color(0xFFA0B6DA)
+val CyberNightTextLight = Color(0xFF758EBC)
+val CyberNightTile = Color(0xFF102447)
+val CyberNightTileLong = Color(0xFF231342)
+val CyberNightTileText = Color(0xFFEAFBFF)
+val CyberNightAccentSoft = Color(0xFF092A3A)
+val CyberNightGoldSoft = Color(0xFF332606)
+val CyberNightErrorSoft = Color(0xFF38102A)
+val CyberNightOk = Color(0xFF00F5A0)
+val CyberNightOkSoft = Color(0xFF0A3327)
+
+val CyberDayBg = Color(0xFFEEF3FF)
+val CyberDaySurface = Color(0xFFE0E8FC)
+val CyberDayCard = Color(0xFFFFFFFF)
+val CyberDayHairline = Color(0xFFC2D0F2)
+val CyberDayTextPrimary = Color(0xFF090D24)
+val CyberDayTextMuted = Color(0xFF3E4B76)
+val CyberDayTextLight = Color(0xFF536394)
+val CyberDayTile = Color(0xFF0D1433)
+val CyberDayTileLong = Color(0xFF2A144D)
+val CyberDayTileText = Color(0xFFEAFBFF)
+val CyberDayAccent = Color(0xFF0077A8)
+val CyberDayAccentSoft = Color(0xFFD9F6FF)
+val CyberDayGold = Color(0xFFB87800)
+val CyberDayGoldSoft = Color(0xFFFFF3CC)
+val CyberDayError = Color(0xFFD6146F)
+val CyberDayErrorSoft = Color(0xFFFFE0EF)
+val CyberDayOk = Color(0xFF007A52)
+val CyberDayOkSoft = Color(0xFFD9FFF0)
 
 @Immutable
 data class KeyfallColors(
@@ -237,13 +278,71 @@ val WinterDarkKeyfallColors = KeyfallColors(
     buttonFg = WinterNightBg,
 )
 
+val CyberLightKeyfallColors = KeyfallColors(
+    isDark = false,
+    bg = CyberDayBg,
+    surface = CyberDaySurface,
+    card = CyberDayCard,
+    hairline = CyberDayHairline,
+    textPrimary = CyberDayTextPrimary,
+    textMuted = CyberDayTextMuted,
+    textLight = CyberDayTextLight,
+    tilePrimary = CyberDayTile,
+    tileLong = CyberDayTileLong,
+    tileText = CyberDayTileText,
+    tileShadow = CyberDayAccent.copy(alpha = 0.22f),
+    tileHighlight = CyberCyan.copy(alpha = 0.26f),
+    tileStem = CyberMagenta.copy(alpha = 0.72f),
+    accent = CyberDayAccent,
+    accentSoft = CyberDayAccentSoft,
+    gold = CyberDayGold,
+    goldSoft = CyberDayGoldSoft,
+    error = CyberDayError,
+    errorSoft = CyberDayErrorSoft,
+    ok = CyberDayOk,
+    okSoft = CyberDayOkSoft,
+    scrim = CyberDayTextPrimary.copy(alpha = 0.44f),
+    buttonBg = CyberDayTile,
+    buttonFg = CyberCyan,
+)
+
+val CyberDarkKeyfallColors = KeyfallColors(
+    isDark = true,
+    bg = CyberNightBg,
+    surface = CyberNightSurface,
+    card = CyberNightCard,
+    hairline = CyberNightHairline,
+    textPrimary = CyberNightTextPrimary,
+    textMuted = CyberNightTextMuted,
+    textLight = CyberNightTextLight,
+    tilePrimary = CyberNightTile,
+    tileLong = CyberNightTileLong,
+    tileText = CyberNightTileText,
+    tileShadow = CyberCyan.copy(alpha = 0.22f),
+    tileHighlight = CyberCyan.copy(alpha = 0.30f),
+    tileStem = CyberMagenta.copy(alpha = 0.80f),
+    accent = CyberCyan,
+    accentSoft = CyberNightAccentSoft,
+    gold = CyberGold,
+    goldSoft = CyberNightGoldSoft,
+    error = CyberMagenta,
+    errorSoft = CyberNightErrorSoft,
+    ok = CyberNightOk,
+    okSoft = CyberNightOkSoft,
+    scrim = Color(0xFF03040A).copy(alpha = 0.74f),
+    buttonBg = CyberCyan,
+    buttonFg = CyberNightBg,
+)
+
 fun adaptiveKeyfallColors(palette: AlbumPalette?, darkTheme: Boolean): KeyfallColors {
     val base = if (darkTheme) DarkKeyfallColors else LightKeyfallColors
     if (palette == null) return base
-    val primary = Color(palette.primaryArgb)
-    val secondary = Color(palette.secondaryArgb)
+    val rawPrimary = Color(palette.primaryArgb)
+    val rawSecondary = Color(palette.secondaryArgb)
     val bgTint = Color(palette.backgroundTintArgb)
     return if (darkTheme) {
+        val primary = rawPrimary.ensureMinLuminance(0.32f)
+        val secondary = rawSecondary.ensureMinLuminance(0.42f)
         base.copy(
             bg = bgTint,
             surface = primary.copy(alpha = 0.14f).compositeOverDark(bgTint),
@@ -255,13 +354,42 @@ fun adaptiveKeyfallColors(palette: AlbumPalette?, darkTheme: Boolean): KeyfallCo
             goldSoft = secondary.copy(alpha = 0.22f),
         )
     } else {
+        val primary = rawPrimary.ensureMaxLuminance(0.34f)
+        val gold = rawSecondary.ensureMaxLuminance(0.40f)
         base.copy(
             accent = primary,
             accentSoft = primary.copy(alpha = 0.14f),
-            gold = AmberGold,
-            goldSoft = AmberSoft,
+            gold = gold,
+            goldSoft = gold.copy(alpha = 0.14f),
         )
     }
+}
+
+private fun Color.perceivedLuminance(): Float =
+    0.2126f * red + 0.7152f * green + 0.0722f * blue
+
+private fun Color.ensureMinLuminance(minLum: Float): Color {
+    val lum = perceivedLuminance()
+    if (lum >= minLum) return this
+    val t = ((minLum - lum) / (1f - lum).coerceAtLeast(0.01f)).coerceIn(0f, 0.78f)
+    return Color(
+        red = red + (1f - red) * t,
+        green = green + (1f - green) * t,
+        blue = blue + (1f - blue) * t,
+        alpha = alpha,
+    )
+}
+
+private fun Color.ensureMaxLuminance(maxLum: Float): Color {
+    val lum = perceivedLuminance()
+    if (lum <= maxLum) return this
+    val factor = (maxLum / lum.coerceAtLeast(0.01f)).coerceIn(0.28f, 1f)
+    return Color(
+        red = red * factor,
+        green = green * factor,
+        blue = blue * factor,
+        alpha = alpha,
+    )
 }
 
 private fun Color.compositeOverDark(backdrop: Color): Color {
@@ -283,4 +411,5 @@ fun resolveThemeColors(
     GameTheme.NEON -> if (darkTheme) DarkKeyfallColors else LightKeyfallColors
     GameTheme.WINTER_HOLIDAY -> if (darkTheme) WinterDarkKeyfallColors else WinterLightKeyfallColors
     GameTheme.ALBUM_ADAPTIVE -> adaptiveKeyfallColors(albumPalette, darkTheme)
+    GameTheme.CYBER_NEON -> if (darkTheme) CyberDarkKeyfallColors else CyberLightKeyfallColors
 }

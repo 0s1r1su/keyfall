@@ -59,6 +59,10 @@ class GameViewModel(application: Application) : AndroidViewModel(application) {
         return created
     }
 
+    fun setAudioMuted(muted: Boolean) {
+        engine?.setAudioMuted(muted)
+    }
+
     fun releaseEngine() {
         engine?.dispose()
         engine = null

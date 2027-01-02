@@ -4,7 +4,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import com.keyfall.app.data.TrackRank
+import kotlin.math.abs
 import kotlin.math.roundToInt
+
+enum class HitJudgment {
+    PERFECT,
+    GREAT,
+    GOOD,
+    MISS,
+}
 
 /**
  * Owns gameplay scoring, combo, multiplier, Fever status, hit accuracy, and rank calculation.
@@ -13,6 +21,29 @@ class ScoreKeeper {
     companion object {
         const val FEVER_THRESHOLD = 25
         const val MAX_RECORDED_HIT_OFFSETS = 600
+        const val PERFECT_THRESHOLD_MS = 45f
+        const val PERFECT_THRESHOLD_MS_SNIPER = 28f
+        const val GREAT_THRESHOLD_MS = 95f
+        const val GREAT_THRESHOLD_MS_SNIPER = 62f
+        const val EARLY_LATE_DISPLAY_MS = 18f
+
+        fun classifyHit(
+            hitOffsetMs: Float?,
+            sniperActive: Boolean,
+            isStartTile: Boolean = false,
+            synthCenterFallback: Boolean = false,
+        ): HitJudgment {
+            if (isStartTile || synthCenterFallback) return HitJudgment.PERFECT
+            if (hitOffsetMs == null || !hitOffsetMs.isFinite()) return HitJudgment.GOOD
+            val absMs = abs(hitOffsetMs)
+            val perfectMs = if (sniperActive) PERFECT_THRESHOLD_MS_SNIPER else PERFECT_THRESHOLD_MS
+            val greatMs = if (sniperActive) GREAT_THRESHOLD_MS_SNIPER else GREAT_THRESHOLD_MS
+            return when {
+                absMs <= perfectMs -> HitJudgment.PERFECT
+                absMs <= greatMs -> HitJudgment.GREAT
+                else -> HitJudgment.GOOD
+            }
+        }
     }
 
     var score by mutableIntStateOf(0)
@@ -25,6 +56,12 @@ class ScoreKeeper {
         private set
 
     var perfectHits by mutableIntStateOf(0)
+        private set
+
+    var greatHits by mutableIntStateOf(0)
+        private set
+
+    var goodHits by mutableIntStateOf(0)
         private set
 
     var totalHits by mutableIntStateOf(0)
@@ -81,13 +118,18 @@ class ScoreKeeper {
         get() = multiplier >= 3
 
     val accuracyPct: Int
-        get() = if (totalHits > 0) (perfectHits * 100) / totalHits else 0
+        get() {
+            val attempts = totalHits + missCount
+            return if (attempts > 0) (perfectHits * 100) / attempts else 0
+        }
 
     fun reset() {
         score = 0
         combo = 0
         maxCombo = 0
         perfectHits = 0
+        greatHits = 0
+        goodHits = 0
         totalHits = 0
         missCount = 0
         feverCharge = 0
@@ -111,6 +153,7 @@ class ScoreKeeper {
         hitOffsetMs: Float? = null,
         isDropRush: Boolean = false,
         scoreScale: Float = 1f,
+        judgment: HitJudgment? = null,
     ): Int {
         val wasFever = isFever
         combo++
@@ -126,10 +169,20 @@ class ScoreKeeper {
             primaryHitCount++
         }
         if (combo > maxCombo) maxCombo = combo
-        if (isPerfect) perfectHits++
+        val resolvedJudgment = judgment ?: when {
+            isPerfect -> HitJudgment.PERFECT
+            hitOffsetMs != null && hitOffsetMs.isFinite() && abs(hitOffsetMs) <= GREAT_THRESHOLD_MS -> HitJudgment.GREAT
+            else -> HitJudgment.GOOD
+        }
+        when (resolvedJudgment) {
+            HitJudgment.PERFECT -> perfectHits++
+            HitJudgment.GREAT -> greatHits++
+            HitJudgment.GOOD -> goodHits++
+            HitJudgment.MISS -> Unit
+        }
 
         if (hitOffsetMs != null && hitOffsetMs.isFinite()) {
-            val clamped = hitOffsetMs.coerceIn(-150f, 150f)
+            val clamped = hitOffsetMs.coerceIn(-165f, 165f)
             hitOffsetSumMs += clamped
             hitOffsetSampleCount++
             if (_hitOffsetsMs.size >= MAX_RECORDED_HIT_OFFSETS) {

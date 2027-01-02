@@ -19,8 +19,8 @@ android {
     applicationId = "com.keyfall.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 6
-    versionName = "2.0.0"
+    versionCode = 7
+    versionName = "3.0.0"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a")

@@ -22,10 +22,17 @@ data class AppUiState(
     val playlistBestScores: Map<String, Int> = emptyMap(),
     val playlistBestRanks: Map<String, TrackRank> = emptyMap(),
     val completedTrackIds: Set<String> = emptySet(),
+    val fullComboTrackIds: Set<String> = emptySet(),
+    val allPerfectTrackIds: Set<String> = emptySet(),
+    val laneKeys: List<String> = listOf("D", "F", "J", "K"),
     val preferredSpeeds: Map<String, Float> = emptyMap(),
     val bestCombo: Int = 0,
     val soundEnabled: Boolean = true,
+    val hitSoundsEnabled: Boolean = true,
     val hapticsEnabled: Boolean = true,
+    val reduceMotion: Boolean = false,
+    val perspective25D: Boolean = false,
+    val synthTimbreIndex: Int = 0,
     val darkTheme: Boolean = false,
     val gameTheme: GameTheme = currentDefaultGameTheme(),
     val playlistPlayOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
@@ -42,5 +49,5 @@ data class AppUiState(
 
 object AudioOffsetLimits {
     const val MIN_AUDIO_OFFSET_MS = -150
-    const val MAX_AUDIO_OFFSET_MS = 280
+    const val MAX_AUDIO_OFFSET_MS = 450
 }

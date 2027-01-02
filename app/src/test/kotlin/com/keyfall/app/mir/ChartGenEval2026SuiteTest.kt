@@ -1920,5 +1920,6 @@ class ChartGenEval2026SuiteTest {
         Difficulty.MEDIUM -> 6.5f
         Difficulty.HARD -> 11.0f
         Difficulty.ENDLESS -> 11.0f
+        Difficulty.EXPERT -> 15.0f
     }
 }

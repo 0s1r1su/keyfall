@@ -101,6 +101,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             libraryMutex.withLock {
                 val soundEnabled = scoreRepo.isSoundEnabled()
                 val hapticsEnabled = scoreRepo.isHapticsEnabled()
+                val hitSoundsEnabled = scoreRepo.isHitSoundsEnabled()
+                val reduceMotion = scoreRepo.isReduceMotion()
+                val perspective25D = scoreRepo.isPerspective25D()
+                val synthTimbreIndex = scoreRepo.getSynthTimbreIndex()
+                val laneKeys = scoreRepo.getLaneKeys()
+                synth.timbre = com.keyfall.app.audio.SynthTimbre.entries.getOrElse(synthTimbreIndex) {
+                    com.keyfall.app.audio.SynthTimbre.GRAND_PIANO
+                }
                 val darkTheme = scoreRepo.isDarkTheme()
                 val gameTheme = scoreRepo.getGameTheme()
                 val playlistPlayOrder = scoreRepo.getPlaylistPlayOrder()
@@ -116,6 +124,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         soundEnabled = soundEnabled,
                         hapticsEnabled = hapticsEnabled,
+                        hitSoundsEnabled = hitSoundsEnabled,
+                        reduceMotion = reduceMotion,
+                        perspective25D = perspective25D,
+                        synthTimbreIndex = synthTimbreIndex,
+                        laneKeys = laneKeys,
                         darkTheme = darkTheme,
                         gameTheme = gameTheme,
                         playlistPlayOrder = playlistPlayOrder,
@@ -154,6 +167,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             trackIds = allTracks.map { it.id },
             playlistIds = playlists.map { it.id },
         )
+        val fullComboIds = scoreRepo.getFullComboTrackIds()
+        val allPerfectIds = scoreRepo.getAllPerfectTrackIds()
 
         val errorParts = buildList {
             customOutcome?.corruptedBackupName?.let { backup ->
@@ -173,9 +188,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 playlistBestScores = stats.playlistBestScores,
                 playlistBestRanks = stats.playlistBestRanks,
                 completedTrackIds = stats.completedTrackIds,
+                fullComboTrackIds = fullComboIds,
+                allPerfectTrackIds = allPerfectIds,
                 preferredSpeeds = stats.preferredSpeeds,
                 bestCombo = stats.bestCombo,
-                libraryError = errorParts.joinToString("\n").ifBlank { state.libraryError },
+                libraryError = errorParts.joinToString("\n").takeIf { it.isNotBlank() },
             )
         }
     }
@@ -410,6 +427,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val resolved = playlistRepo.resolveTracks(playlist, customTracks)
         if (resolved.isEmpty()) return
 
+        launchJob?.cancel()
         previewPlayer.stop()
         val clamped = CompletionAndSpeedPolicy.clampStartSpeed(startSpeed)
         val unlocked = CompletionAndSpeedPolicy.isPlaylistSpeedSelectionUnlocked(
@@ -425,24 +443,75 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 scoreRepo.setPreferredStartSpeed(speedKey, clamped)
             }
         }
-        _uiState.update { state ->
-            state.copy(
-                playlistPlayOrder = playOrder,
-                activeLaunchConfig = GameLaunchConfig(
-                    tracks = resolved,
-                    playlistId = playlist.id,
-                    playlistName = playlist.name,
-                    startSpeedMultiplier = if (unlocked) clamped else 1.0f,
-                    launchSessionId = nextLaunchSessionId.getAndIncrement(),
-                    chillMode = chillMode,
-                    playOrder = playOrder,
-                    shuffleSeed = if (playOrder == PlaylistPlayOrder.SHUFFLE) System.currentTimeMillis() else 0L,
-                    modifiers = modifiers,
-                )
-            )
-        }
         viewModelScope.launch(Dispatchers.IO) {
             scoreRepo.setPlaylistPlayOrder(playOrder)
+        }
+        if (resolved.any { it.isCustomAudio }) {
+            launchJob = viewModelScope.launch {
+                val preparedTracks = withContext(Dispatchers.IO) {
+                    resolved.map { track ->
+                        if (!track.isCustomAudio) {
+                            track
+                        } else {
+                            try {
+                                val notes = customTrackRepo.synthesizeOrLoadChart(
+                                    track = track,
+                                    difficulty = track.difficulty,
+                                    gripMode = GripMode.TWO_THUMB,
+                                )
+                                if (notes.isNotEmpty()) {
+                                    val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(track.difficulty)
+                                    track.copy(
+                                        baseSpeed = baseSpeed,
+                                        maxSpeed = baseSpeed * 1.6f,
+                                        timedNotes = notes,
+                                    )
+                                } else {
+                                    track
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                AppLog.w(TAG, "Playlist chart synthesis failed for ${track.id}, using cached notes", e)
+                                track
+                            }
+                        }
+                    }
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        playlistPlayOrder = playOrder,
+                        activeLaunchConfig = GameLaunchConfig(
+                            tracks = preparedTracks,
+                            playlistId = playlist.id,
+                            playlistName = playlist.name,
+                            startSpeedMultiplier = if (unlocked) clamped else 1.0f,
+                            launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                            chillMode = chillMode,
+                            playOrder = playOrder,
+                            shuffleSeed = if (playOrder == PlaylistPlayOrder.SHUFFLE) System.currentTimeMillis() else 0L,
+                            modifiers = modifiers,
+                        )
+                    )
+                }
+            }
+        } else {
+            _uiState.update { state ->
+                state.copy(
+                    playlistPlayOrder = playOrder,
+                    activeLaunchConfig = GameLaunchConfig(
+                        tracks = resolved,
+                        playlistId = playlist.id,
+                        playlistName = playlist.name,
+                        startSpeedMultiplier = if (unlocked) clamped else 1.0f,
+                        launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                        chillMode = chillMode,
+                        playOrder = playOrder,
+                        shuffleSeed = if (playOrder == PlaylistPlayOrder.SHUFFLE) System.currentTimeMillis() else 0L,
+                        modifiers = modifiers,
+                    )
+                )
+            }
         }
     }
 
@@ -483,6 +552,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onTrackCompleted(trackId: String) {
+        if (_uiState.value.activeLaunchConfig?.practiceConfig != null) return
         _uiState.update { state ->
             state.copy(completedTrackIds = state.completedTrackIds + trackId)
         }
@@ -498,6 +568,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         engine: GameEngine,
         launchConfig: GameLaunchConfig? = _uiState.value.activeLaunchConfig,
     ): Boolean {
+        if (!engine.isEligibleForRecords || launchConfig?.practiceConfig != null) return false
         val finishedMelody = (!engine.track.isEndless && (engine.isEndlessMode || engine.canContinueEndless)) ||
             engine.isPlaylistCompleted ||
             engine.isMarathonMode
@@ -533,6 +604,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 val prevScore = state.bestScores[trackId] ?: 0
                 val prevRank = state.bestRanks[trackId] ?: TrackRank.NONE
+                val earnedAp = finishedMelody && engine.isAllPerfect
+                val earnedFc = finishedMelody && (engine.isFullCombo || earnedAp)
                 state.copy(
                     bestCombo = newBestCombo,
                     completedTrackIds = if (finishedMelody) {
@@ -540,6 +613,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         state.completedTrackIds
                     },
+                    fullComboTrackIds = if (earnedFc) state.fullComboTrackIds + trackId else state.fullComboTrackIds,
+                    allPerfectTrackIds = if (earnedAp) state.allPerfectTrackIds + trackId else state.allPerfectTrackIds,
                     bestScores = if (score > prevScore) {
                         state.bestScores + (trackId to score)
                     } else {
@@ -554,6 +629,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val earnedAp = finishedMelody && playlistId == null && engine.isAllPerfect
+        val earnedFc = finishedMelody && playlistId == null && (engine.isFullCombo || earnedAp)
         viewModelScope.launch(Dispatchers.IO) {
             scoreRepo.saveComboIfBest(maxCombo)
             if (playlistId != null) {
@@ -562,6 +639,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 if (finishedMelody) {
                     scoreRepo.markTrackCompleted(trackId)
+                }
+                if (earnedAp) {
+                    scoreRepo.markTrackAllPerfect(trackId)
+                } else if (earnedFc) {
+                    scoreRepo.markTrackFullCombo(trackId)
                 }
                 scoreRepo.saveRankIfBest(trackId, rank)
                 scoreRepo.saveScoreIfBest(trackId, score)
@@ -593,6 +675,151 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleHitSounds() {
+        val next = !_uiState.value.hitSoundsEnabled
+        _uiState.update { it.copy(hitSoundsEnabled = next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setHitSoundsEnabled(next)
+        }
+    }
+
+    fun toggleReduceMotion() {
+        val next = !_uiState.value.reduceMotion
+        _uiState.update { it.copy(reduceMotion = next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setReduceMotion(next)
+        }
+    }
+
+    fun togglePerspective25D() {
+        val next = !_uiState.value.perspective25D
+        _uiState.update { it.copy(perspective25D = next) }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setPerspective25D(next)
+        }
+    }
+
+    fun setSynthTimbreIndex(index: Int) {
+        val safe = index.coerceIn(0, com.keyfall.app.audio.SynthTimbre.entries.lastIndex)
+        synth.timbre = com.keyfall.app.audio.SynthTimbre.entries[safe]
+        _uiState.update { it.copy(synthTimbreIndex = safe) }
+        if (_uiState.value.soundEnabled) {
+            synth.start()
+            synth.playNote(64, velocity = 0.72)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setSynthTimbreIndex(safe)
+        }
+    }
+
+    fun setLaneKeys(keys: List<String>) {
+        val normalized = com.keyfall.app.data.CommonScoreStore.normalizeLaneKeys(keys)
+        _uiState.update { it.copy(laneKeys = normalized) }
+        viewModelScope.launch(Dispatchers.IO) {
+            scoreRepo.setLaneKeys(normalized)
+        }
+    }
+
+    fun exportBackupJson(): String = scoreRepo.exportBackupJson()
+
+    fun importBackupJson(rawJson: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = runCatching { scoreRepo.importBackupJson(rawJson) }.getOrNull()
+            if (res != null && res.ok) {
+                libraryMutex.withLock {
+                    val soundEnabled = scoreRepo.isSoundEnabled()
+                    val hapticsEnabled = scoreRepo.isHapticsEnabled()
+                    val hitSoundsEnabled = scoreRepo.isHitSoundsEnabled()
+                    val reduceMotion = scoreRepo.isReduceMotion()
+                    val perspective25D = scoreRepo.isPerspective25D()
+                    val synthTimbreIndex = scoreRepo.getSynthTimbreIndex()
+                    val laneKeys = scoreRepo.getLaneKeys()
+                    synth.timbre = com.keyfall.app.audio.SynthTimbre.entries.getOrElse(synthTimbreIndex) {
+                        com.keyfall.app.audio.SynthTimbre.GRAND_PIANO
+                    }
+                    val darkTheme = scoreRepo.isDarkTheme()
+                    val gameTheme = scoreRepo.getGameTheme()
+                    val playlistPlayOrder = scoreRepo.getPlaylistPlayOrder()
+                    val proMlEnabled = scoreRepo.isProMlAnalysisEnabled()
+                    val profile = outputProfileManager.activeProfile.value
+                    val audioOffsetMs = scoreRepo.getAudioOffsetMsForProfile(
+                        profileName = profile.name,
+                        defaultMs = profile.defaultOffsetMs,
+                    )
+                    synth.isMuted = !soundEnabled
+
+                    _uiState.update {
+                        it.copy(
+                            soundEnabled = soundEnabled,
+                            hapticsEnabled = hapticsEnabled,
+                            hitSoundsEnabled = hitSoundsEnabled,
+                            reduceMotion = reduceMotion,
+                            perspective25D = perspective25D,
+                            synthTimbreIndex = synthTimbreIndex,
+                            laneKeys = laneKeys,
+                            darkTheme = darkTheme,
+                            gameTheme = gameTheme,
+                            playlistPlayOrder = playlistPlayOrder,
+                            activeOutputProfile = profile,
+                            audioOffsetMs = audioOffsetMs,
+                            proMlEnabled = proMlEnabled,
+                            libraryError = null,
+                        )
+                    }
+                    reloadLibraryLocked()
+                }
+            } else {
+                _uiState.update {
+                    it.copy(libraryError = res?.errorMessage ?: "Не удалось импортировать файл бэкапа (.json)")
+                }
+            }
+        }
+    }
+
+    fun launchPracticeTrack(
+        track: Track,
+        practiceConfig: com.keyfall.app.game.PracticeConfig,
+        startSpeed: Float,
+        selectedDifficulty: Difficulty = track.difficulty,
+        modifiers: Set<GameplayModifier> = emptySet(),
+    ) {
+        launchJob?.cancel()
+        previewPlayer.stop()
+        val clamped = CompletionAndSpeedPolicy.clampStartSpeed(startSpeed)
+        launchJob = viewModelScope.launch {
+            val launchTrackObj = if (track.isCustomAudio) {
+                withContext(Dispatchers.Default) {
+                    runCatching {
+                        val notes = customTrackRepo.synthesizeOrLoadChart(track, selectedDifficulty, GripMode.TWO_THUMB)
+                        if (notes.isNotEmpty()) {
+                            val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(selectedDifficulty)
+                            track.copy(
+                                difficulty = selectedDifficulty,
+                                baseSpeed = baseSpeed,
+                                maxSpeed = baseSpeed * 1.6f,
+                                timedNotes = notes,
+                            )
+                        } else track
+                    }.getOrDefault(track)
+                }
+            } else {
+                track
+            }
+            _uiState.update { state ->
+                state.copy(
+                    activeLaunchConfig = GameLaunchConfig(
+                        tracks = listOf(launchTrackObj),
+                        startSpeedMultiplier = clamped,
+                        launchSessionId = nextLaunchSessionId.getAndIncrement(),
+                        chillMode = true,
+                        modifiers = modifiers,
+                        practiceConfig = practiceConfig,
+                    ),
+                )
+            }
+        }
+    }
+
     fun toggleTheme() {
         val next = !_uiState.value.darkTheme
         _uiState.update { it.copy(darkTheme = next) }
@@ -612,12 +839,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cycleQuickGameTheme() {
-        val next = if (_uiState.value.gameTheme == GameTheme.WINTER_HOLIDAY) {
-            GameTheme.NEON
-        } else {
-            GameTheme.WINTER_HOLIDAY
-        }
-        setGameTheme(next)
+        val entries = GameTheme.entries
+        val nextIdx = (entries.indexOf(_uiState.value.gameTheme) + 1) % entries.size
+        setGameTheme(entries[nextIdx])
     }
 
     fun setPlaylistPlayOrder(order: PlaylistPlayOrder) {
@@ -654,13 +878,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun playCalibrationTick() {
-        if (!_uiState.value.soundEnabled) {
-            synth.isMuted = false
-            _uiState.update { it.copy(soundEnabled = true) }
-            viewModelScope.launch(Dispatchers.IO) {
-                scoreRepo.setSoundEnabled(true)
-            }
-        }
+        synth.isMuted = false
         synth.playNote(76, velocity = 0.85)
     }
 

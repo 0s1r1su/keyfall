@@ -601,12 +601,28 @@ void MirDspEngine::processCurrentFrame() noexcept {
     // Input and output safely alias in PFFFT ordered transform.
     pffft_transform_ordered(fftLong_, fftBuf_, fftBuf_, fftWork_, PFFFT_FORWARD);
 
+    // Cache long-window bin magnitudes once per frame (~4x fewer sqrt calls).
+    magLongScratch_[0] = std::fabs(fftBuf_[0]) * longMagScale_;
+    for (int k = 1; k < kLongBins - 1; ++k) {
+        const float re = fftBuf_[2 * k];
+        const float im = fftBuf_[2 * k + 1];
+        magLongScratch_[k] = std::sqrt(re * re + im * im) * longMagScale_;
+    }
+    magLongScratch_[kLongBins - 1] = std::fabs(fftBuf_[1]) * longMagScale_;
+
+    auto sampleCachedMag = [this](float binPos) noexcept -> float {
+        if (binPos <= 0.0f || binPos >= static_cast<float>(kLongBins - 1)) return 0.0f;
+        const int i0 = static_cast<int>(binPos);
+        const float frac = binPos - static_cast<float>(i0);
+        return magLongScratch_[i0] * (1.0f - frac) + magLongScratch_[i0 + 1] * frac;
+    };
+
     // 4. Raw visualization envelopes from exact FFT bins (20..250, 250..4000, 4000..11000 Hz).
     auto avgBandMag = [this](int startK, int endK) noexcept -> float {
         if (endK <= startK) return 0.0f;
         float sum = 0.0f;
         for (int k = startK; k < endK; ++k) {
-            sum += orderedBinMag(fftBuf_, kLongBins, k, longMagScale_);
+            sum += magLongScratch_[k];
         }
         return std::log1p(kLogGamma * (sum / static_cast<float>(endK - startK)));
     };
@@ -619,7 +635,7 @@ void MirDspEngine::processCurrentFrame() noexcept {
     double sfmSumPwr = 0.0;
     const int sfmCount = sfmBinEnd_ - sfmBinStart_;
     for (int k = sfmBinStart_; k < sfmBinEnd_; ++k) {
-        const float mag = orderedBinMag(fftBuf_, kLongBins, k, longMagScale_);
+        const float mag = magLongScratch_[k];
         const double pwr = static_cast<double>(mag) * static_cast<double>(mag);
         sfmSumLog += std::log(pwr + 1e-12);
         sfmSumPwr += pwr;
@@ -634,7 +650,7 @@ void MirDspEngine::processCurrentFrame() noexcept {
     float* chromaOut = rawChromaRing_[ringSlot];
     std::memset(chromaOut, 0, sizeof(float) * kChromaBins);
     for (int k = chromaBinStart_; k <= chromaBinEnd_; ++k) {
-        const float mag = orderedBinMag(fftBuf_, kLongBins, k, longMagScale_);
+        const float mag = magLongScratch_[k];
         const float pwr = mag * mag;
         const int base = chromaBinPc_[k];
         const float frac = chromaBinFrac_[k];
@@ -658,7 +674,7 @@ void MirDspEngine::processCurrentFrame() noexcept {
     const float binsPerHz = static_cast<float>(kLongFftSize) / static_cast<float>(kTargetSampleRate);
     float maxBandMag = 0.0f;
     for (int k = 9; k <= 190; ++k) {
-        const float m = orderedBinMag(fftBuf_, kLongBins, k, longMagScale_);
+        const float m = magLongScratch_[k];
         if (m > maxBandMag) maxBandMag = m;
     }
     if (maxBandMag > 1e-4f) {
@@ -669,7 +685,7 @@ void MirDspEngine::processCurrentFrame() noexcept {
         for (int idx = 0; idx < kMidiPitchCount; ++idx) {
             const float midi = static_cast<float>(kMinMidiPitch + idx);
             const float f0 = 440.0f * std::pow(2.0f, (midi - 69.0f) / 12.0f);
-            const float f0Mag = sampleMagInterp(fftBuf_, kLongBins, f0 * binsPerHz, longMagScale_);
+            const float f0Mag = sampleCachedMag(f0 * binsPerHz);
             if (f0Mag < 0.22f * maxBandMag) {
                 pitchSalience_[idx] = 0.0f;
                 continue;
@@ -679,7 +695,7 @@ void MirDspEngine::processCurrentFrame() noexcept {
             for (int h = 1; h <= 4; ++h) {
                 const float hf = f0 * static_cast<float>(h);
                 if (hf >= 10500.0f) break;
-                num += kHarmWeights[h - 1] * sampleMagInterp(fftBuf_, kLongBins, hf * binsPerHz, longMagScale_);
+                num += kHarmWeights[h - 1] * sampleCachedMag(hf * binsPerHz);
                 den += kHarmWeights[h - 1];
             }
             const float sal = (den > 0.0f) ? (num / den) : 0.0f;
@@ -718,7 +734,7 @@ void MirDspEngine::processCurrentFrame() noexcept {
         for (int j = 0; j < cnt; ++j) {
             const float w = mel96Fb_.weights[off + j];
             if (w > 0.0f) {
-                sum += w * orderedBinMag(fftBuf_, kLongBins, startK + j, longMagScale_);
+                sum += w * magLongScratch_[startK + j];
             }
         }
         currMel_[m] = std::log1p(kLogGamma * sum);
@@ -894,7 +910,6 @@ void MirDspEngine::emitDelayedHpssFrame(int outIdx) noexcept {
         oMelody = (sumMel / static_cast<float>(melodyEnd_ - melodyStart_)) + 0.25f * hRatio * hcdf;
     }
 
-    std::memcpy(prevP_, currP_, sizeof(float) * kMelBands);
     std::memcpy(prevHR_, currHR_, sizeof(float) * kMelBands);
     std::memcpy(prevShortHist_[2], prevShortHist_[1], sizeof(float) * 3);
     std::memcpy(prevShortHist_[1], prevShortHist_[0], sizeof(float) * 3);

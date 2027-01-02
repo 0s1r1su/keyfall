@@ -18,6 +18,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.keyfall.app.BuildConfig
 import com.keyfall.app.util.AppLog
 import java.io.File
+import java.util.IdentityHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -71,6 +72,8 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         private const val TAG = "AudioClockPlayer"
         private const val CLOCK_TAG = "KeyfallClock"
         private const val FIXED_AUDIO_SPEED = 1.0f
+        private const val MIN_AUDIO_SPEED = 0.5f
+        private const val MAX_AUDIO_SPEED = 1.5f
         private const val HARD_SNAP_THRESHOLD_SEC = KalmanAudioClock.HARD_SNAP_THRESHOLD_SEC
         private const val KALMAN_UPDATE_INTERVAL_SEC = 0.060f
         private const val WARMUP_ZERO_GRACE_SEC = 1.5f
@@ -88,7 +91,12 @@ class AudioClockPlayer(context: Context) : AudioClockController {
     private var primaryPlayer: ExoPlayer? = null
     private var currentFilePath: String? = null
     private var isPrepared = false
+    private var isBuffering = false
     private var isMuted = false
+    private var playbackSpeed = FIXED_AUDIO_SPEED
+    private var pendingSeekSec: Float? = null
+    private var awaitingSeekTargetMs: Long? = null
+    private var awaitingSeekFrames = 0
     private var smoothTimeSec = 0f
     private var lastPollNanos = 0L
 
@@ -104,6 +112,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
     private var standbyFilePath: String? = null
     private var standbyPrepared = false
     private var standbyRequestId = 0L
+    private val slotListeners = IdentityHashMap<ExoPlayer, Player.Listener>()
 
     // Clock & debug telemetry state (zero hot-loop allocations)
     private var backwardEventsCount = 0
@@ -126,11 +135,21 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         errorListener = listener
     }
 
+    override fun setMuted(muted: Boolean) {
+        isMuted = muted
+        runOnMainSync {
+            val vol = if (muted) 0f else 1f
+            primaryPlayer?.volume = vol
+            standbyPlayer?.volume = vol
+        }
+    }
+
     override fun prepare(filePath: String, muted: Boolean) {
         val gen = generation.incrementAndGet()
         runOnMainSync {
             releasePlayerSafe(primaryPlayer)
             releasePlayerSafe(standbyPlayer)
+            slotListeners.clear()
             primaryPlayer = null
             standbyPlayer = null
             standbyFilePath = null
@@ -139,7 +158,10 @@ class AudioClockPlayer(context: Context) : AudioClockController {
 
             currentFilePath = filePath
             isMuted = muted
+            playbackSpeed = FIXED_AUDIO_SPEED
+            pendingSeekSec = null
             isPrepared = false
+            isBuffering = false
             isPlaying = false
             hasCompleted = false
             pendingStartAfterPrepare = false
@@ -153,8 +175,10 @@ class AudioClockPlayer(context: Context) : AudioClockController {
 
     private fun preparePrimaryOnMain(filePath: String, muted: Boolean, expectedGen: Long) {
         if (generation.get() != expectedGen) return
+        var created: ExoPlayer? = null
         try {
             val player = buildExoPlayer()
+            created = player
             primaryPlayer = player
             attachSlotListener(player, expectedGen)
             val vol = if (muted) 0f else 1f
@@ -166,19 +190,31 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         } catch (e: Exception) {
             AppLog.w(TAG, "Failed to prepare ExoPlayer for $filePath", e)
             primaryPlayer = null
+            releasePlayerSafe(created)
             isPrepared = false
             errorListener?.invoke("Не удалось загрузить аудиофайл")
         }
     }
 
     private fun attachSlotListener(player: ExoPlayer, expectedGen: Long) {
-        player.addListener(object : Player.Listener {
+        slotListeners.remove(player)?.let { oldListener ->
+            try {
+                player.removeListener(oldListener)
+            } catch (e: Exception) {
+                AppLog.w(TAG, "ExoPlayer removeListener failed before reattach", e)
+            }
+        }
+        val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (generation.get() != expectedGen) return
                 when {
                     primaryPlayer === player -> {
                         when (playbackState) {
+                            Player.STATE_BUFFERING -> {
+                                isBuffering = true
+                            }
                             Player.STATE_READY -> {
+                                isBuffering = false
                                 isPrepared = true
                                 if (pendingStartAfterPrepare) {
                                     pendingStartAfterPrepare = false
@@ -186,6 +222,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                                 }
                             }
                             Player.STATE_ENDED -> {
+                                isBuffering = false
                                 isPlaying = false
                                 hasCompleted = true
                             }
@@ -216,31 +253,36 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                     }
                 }
             }
-        })
+        }
+        slotListeners[player] = listener
+        player.addListener(listener)
     }
 
     override fun start(speed: Float) {
         runOnMainSync {
             val player = primaryPlayer ?: return@runOnMainSync
+            val targetSec = pendingSeekSec ?: 0f
             if (!isPrepared) {
                 pendingStartAfterPrepare = true
                 hasCompleted = false
-                resetClockState(0f)
+                resetClockState(targetSec)
                 return@runOnMainSync
             }
             pendingStartAfterPrepare = false
             hasCompleted = false
-            resetClockState(0f)
+            resetClockState(targetSec)
             startExoPlayerOnMain(player)
         }
     }
 
     private fun startExoPlayerOnMain(player: ExoPlayer) {
         try {
-            // Music ALWAYS plays at native 1.0x pitch & tempo; visual speed is decoupled as Highway Speed.
-            player.playbackParameters = PlaybackParameters.DEFAULT
-            player.seekTo(0L)
+            val targetSec = pendingSeekSec ?: 0f
+            pendingSeekSec = null
+            player.playbackParameters = playbackParametersFor(playbackSpeed)
+            player.seekTo((targetSec * 1000f).toLong())
             player.play()
+            resetClockState(targetSec)
             lastPollNanos = System.nanoTime()
             isPlaying = true
             hasCompleted = false
@@ -251,8 +293,53 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         }
     }
 
+    private fun playbackParametersFor(speed: Float): PlaybackParameters =
+        if (abs(speed - FIXED_AUDIO_SPEED) < 0.001f) {
+            PlaybackParameters.DEFAULT
+        } else {
+            PlaybackParameters(speed.coerceIn(MIN_AUDIO_SPEED, MAX_AUDIO_SPEED), 1.0f)
+        }
+
     override fun setPlaybackSpeed(speed: Float) {
-        // Intentionally a no-op: audio playback is locked to 1.0x to preserve original pitch/tempo.
+        val clamped = if (speed.isFinite()) speed.coerceIn(MIN_AUDIO_SPEED, MAX_AUDIO_SPEED) else FIXED_AUDIO_SPEED
+        playbackSpeed = clamped
+        runOnMainSync {
+            val player = primaryPlayer ?: return@runOnMainSync
+            try {
+                player.playbackParameters = playbackParametersFor(clamped)
+            } catch (e: Exception) {
+                AppLog.w(TAG, "Failed to apply ExoPlayer playbackParameters ($clamped)", e)
+            }
+        }
+    }
+
+    override fun seekTo(positionSec: Float) {
+        val safeSec = if (positionSec.isFinite()) positionSec.coerceAtLeast(0f) else 0f
+        val targetMs = (safeSec * 1000f).toLong()
+        runOnMainSync {
+            val player = primaryPlayer
+            hasCompleted = false
+            resetClockState(safeSec)
+            if (player != null && isPrepared) {
+                val shouldSkipRedundant = isPlaying && abs(player.currentPosition - targetMs) <= 20L
+                pendingSeekSec = null
+                if (!shouldSkipRedundant) {
+                    awaitingSeekTargetMs = targetMs
+                    awaitingSeekFrames = 0
+                    try {
+                        player.seekTo(targetMs)
+                    } catch (e: Exception) {
+                        awaitingSeekTargetMs = null
+                        AppLog.w(TAG, "ExoPlayer seekTo($safeSec) failed", e)
+                    }
+                } else {
+                    awaitingSeekTargetMs = null
+                }
+            } else {
+                awaitingSeekTargetMs = null
+                pendingSeekSec = safeSec
+            }
+        }
     }
 
     override fun prepareStandbyAsync(filePath: String, muted: Boolean) {
@@ -268,8 +355,10 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             standbyFilePath = filePath
             standbyRequestId++
 
+            var createdStandby: ExoPlayer? = null
             try {
                 val player = buildExoPlayer()
+                createdStandby = player
                 standbyPlayer = player
                 attachSlotListener(player, expectedGen)
                 val vol = if (muted) 0f else 1f
@@ -281,12 +370,15 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             } catch (e: Exception) {
                 AppLog.w(TAG, "Standby ExoPlayer preparation failed for $filePath", e)
                 standbyPlayer = null
+                releasePlayerSafe(createdStandby)
                 standbyPrepared = false
             }
         }
     }
 
     override fun activateStandbyAndStart(speed: Float) {
+        val clampedSpeed = if (speed.isFinite()) speed.coerceIn(MIN_AUDIO_SPEED, MAX_AUDIO_SPEED) else FIXED_AUDIO_SPEED
+        playbackSpeed = clampedSpeed
         runOnMainSync {
             val oldPrimary = primaryPlayer
             val readyStandby = standbyPlayer
@@ -305,6 +397,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                 isPrepared = wasReady
                 isPlaying = false
                 hasCompleted = false
+                awaitingSeekTargetMs = null
                 resetClockState(0f)
                 pendingStartAfterPrepare = !wasReady
 
@@ -318,7 +411,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
 
             if (fallbackPath != null) {
                 prepare(fallbackPath, muted)
-                start(FIXED_AUDIO_SPEED)
+                start(clampedSpeed)
             } else {
                 primaryPlayer = null
                 releasePlayerSafe(oldPrimary)
@@ -350,7 +443,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                 return@runOnMainSync
             }
             try {
-                player.playbackParameters = PlaybackParameters.DEFAULT
+                player.playbackParameters = playbackParametersFor(playbackSpeed)
                 player.play()
                 val posMs = player.currentPosition
                 lastPollNanos = System.nanoTime()
@@ -403,14 +496,15 @@ class AudioClockPlayer(context: Context) : AudioClockController {
 
         if (hasCompleted) {
             val prev = smoothTimeSec
-            smoothTimeSec = maxOf(prev, prev + elapsedSec * FIXED_AUDIO_SPEED)
+            smoothTimeSec = maxOf(prev, prev + elapsedSec * playbackSpeed)
             return smoothTimeSec
         }
 
         val player = primaryPlayer
-        if (player == null || !isPrepared || !isPlaying) return smoothTimeSec
+        if (player == null || !isPrepared || !isPlaying || isBuffering) return smoothTimeSec
 
         val baseSmooth = smoothTimeSec
+        val effectiveElapsedSec = elapsedSec * playbackSpeed
         timeSinceLastKalmanUpdateSec += elapsedSec
         elapsedSinceStartSec += elapsedSec
 
@@ -432,7 +526,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             kalmanClock.reset(baseSmooth)
             baseSmooth
         } else {
-            kalmanClock.predict(elapsedSec)
+            kalmanClock.predict(effectiveElapsedSec)
         }
 
         // Track AudioHAL step plateaus so stale readings never pull the Kalman estimate back.
@@ -444,12 +538,26 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             stalePosDurationSec = 0f
         }
 
-        val hasNewForKalman = rawPosMs != null && rawPosMs != lastKalmanRawPosMs
-        if (rawPosMs != null && !isWarmupZero && hasNewForKalman &&
+        val pendingTargetMs = awaitingSeekTargetMs
+        val effectiveRawPosMs: Long? = if (pendingTargetMs != null && rawPosMs != null) {
+            awaitingSeekFrames++
+            if (abs(rawPosMs - pendingTargetMs) <= 250L || awaitingSeekFrames >= 30) {
+                awaitingSeekTargetMs = null
+                awaitingSeekFrames = 0
+                rawPosMs
+            } else {
+                null
+            }
+        } else {
+            rawPosMs
+        }
+
+        val hasNewForKalman = effectiveRawPosMs != null && effectiveRawPosMs != lastKalmanRawPosMs
+        if (effectiveRawPosMs != null && !isWarmupZero && hasNewForKalman &&
             (timeSinceLastKalmanUpdateSec >= KALMAN_UPDATE_INTERVAL_SEC ||
-                (!hasReceivedNonZeroPos && rawPosMs > 0L))
+                (!hasReceivedNonZeroPos && effectiveRawPosMs > 0L))
         ) {
-            val posSec = rawPosMs / 1000f
+            val posSec = effectiveRawPosMs / 1000f
             val innovation = posSec - predicted
             if (innovation > HARD_SNAP_THRESHOLD_SEC) {
                 farForwardDurationSec += timeSinceLastKalmanUpdateSec
@@ -460,7 +568,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
                 (prevStaleDurationSec > STALL_SNAP_MIN_DURATION_SEC ||
                     farForwardDurationSec >= FAR_FORWARD_SNAP_DURATION_SEC)
 
-            if (!hasReceivedNonZeroPos && rawPosMs > 0L) {
+            if (!hasReceivedNonZeroPos && effectiveRawPosMs > 0L) {
                 hasReceivedNonZeroPos = true
                 if (elapsedSinceStartSec < WARMUP_ZERO_GRACE_SEC && abs(innovation) > KalmanAudioClock.OUTLIER_THRESHOLD_SEC) {
                     kalmanClock.reset(maxOf(baseSmooth, posSec))
@@ -473,7 +581,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             if (sustainedStallSnap) {
                 farForwardDurationSec = 0f
             }
-            lastKalmanRawPosMs = rawPosMs
+            lastKalmanRawPosMs = effectiveRawPosMs
             timeSinceLastKalmanUpdateSec = 0f
         }
 
@@ -549,6 +657,7 @@ class AudioClockPlayer(context: Context) : AudioClockController {
         runOnMainSync {
             releasePlayerSafe(primaryPlayer)
             releasePlayerSafe(standbyPlayer)
+            slotListeners.clear()
             primaryPlayer = null
             standbyPlayer = null
             standbyFilePath = null
@@ -556,8 +665,11 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             standbyRequestId++
             isPlaying = false
             isPrepared = false
+            isBuffering = false
             hasCompleted = false
             pendingStartAfterPrepare = false
+            playbackSpeed = FIXED_AUDIO_SPEED
+            pendingSeekSec = null
             resetClockState(0f)
         }
     }
@@ -570,7 +682,8 @@ class AudioClockPlayer(context: Context) : AudioClockController {
             .build()
         return ExoPlayer.Builder(appContext)
             .setLooper(Looper.getMainLooper())
-            .setAudioAttributes(attrs, false)
+            .setAudioAttributes(attrs, true)
+            .setHandleAudioBecomingNoisy(true)
             .build()
     }
 
@@ -583,10 +696,33 @@ class AudioClockPlayer(context: Context) : AudioClockController {
 
     private fun releasePlayerSafe(player: ExoPlayer?) {
         if (player == null) return
+        val listener = slotListeners.remove(player)
+        if (listener != null) {
+            try {
+                player.removeListener(listener)
+            } catch (e: Exception) {
+                AppLog.w(TAG, "ExoPlayer removeListener failed during release", e)
+            }
+        }
+        try {
+            player.volume = 0f
+        } catch (e: Exception) {
+            AppLog.w(TAG, "ExoPlayer volume mute failed during release", e)
+        }
+        try {
+            player.pause()
+        } catch (e: Exception) {
+            AppLog.w(TAG, "ExoPlayer pause failed during release", e)
+        }
         try {
             player.stop()
         } catch (e: Exception) {
             AppLog.w(TAG, "ExoPlayer stop failed during release", e)
+        }
+        try {
+            player.clearMediaItems()
+        } catch (e: Exception) {
+            AppLog.w(TAG, "ExoPlayer clearMediaItems failed during release", e)
         }
         try {
             player.release()

@@ -1,6 +1,17 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package com.keyfall.app.audio
 
 import com.keyfall.app.util.WebHost
+
+private fun jsStartTrackAt(offsetSec: Double): Boolean =
+    js("!!window.KeyfallHost.startTrack(offsetSec)")
+
+private fun jsSeekTrackIfSupported(posSec: Double): Unit =
+    js("{ if (window.KeyfallHost && typeof window.KeyfallHost.seekTrack === 'function') { window.KeyfallHost.seekTrack(posSec); } }")
+
+private fun jsSetTrackRateIfSupported(rate: Double): Unit =
+    js("{ if (window.KeyfallHost && typeof window.KeyfallHost.setTrackRate === 'function') { window.KeyfallHost.setTrackRate(rate); } }")
 
 /**
  * Sample-accurate WebAudio `AudioBufferSourceNode` dual-deck clock player fused through
@@ -13,6 +24,8 @@ class WebAudioClockPlayer : AudioClockController {
     private var pendingStart = false
     private var lastRawPosSec = 0f
     private var stallSec = 0f
+    private var playbackRate = 1.0f
+    private var pendingSeekSec: Float? = null
 
     override val isPlaying: Boolean
         get() = WebHost.isTrackPlaying()
@@ -25,6 +38,8 @@ class WebAudioClockPlayer : AudioClockController {
         pendingStart = false
         lastRawPosSec = 0f
         stallSec = 0f
+        playbackRate = 1.0f
+        pendingSeekSec = null
         clock = KalmanAudioClock(0f)
 
         WebHost.prepareTrack(filePath, muted) { ok, err ->
@@ -32,7 +47,15 @@ class WebAudioClockPlayer : AudioClockController {
                 prepared = true
                 if (pendingStart) {
                     pendingStart = false
-                    WebHost.startTrack()
+                    val off = pendingSeekSec ?: 0f
+                    if (off > 0f) {
+                        jsStartTrackAt(off.toDouble())
+                    } else {
+                        WebHost.startTrack()
+                    }
+                    if (playbackRate != 1.0f) {
+                        jsSetTrackRateIfSupported(playbackRate.toDouble())
+                    }
                 }
             } else {
                 prepared = false
@@ -43,18 +66,39 @@ class WebAudioClockPlayer : AudioClockController {
     }
 
     override fun start(speed: Float) {
-        clock = KalmanAudioClock(0f)
-        lastRawPosSec = 0f
+        val startSec = pendingSeekSec ?: 0f
+        clock = KalmanAudioClock(startSec)
+        lastRawPosSec = startSec
         stallSec = 0f
         if (prepared) {
-            WebHost.startTrack()
+            if (pendingSeekSec != null) {
+                jsStartTrackAt(startSec.toDouble())
+            } else {
+                WebHost.startTrack()
+            }
+            if (playbackRate != 1.0f) {
+                jsSetTrackRateIfSupported(playbackRate.toDouble())
+            }
         } else {
             pendingStart = true
         }
     }
 
     override fun setPlaybackSpeed(speed: Float) {
-        // Audio stays strictly locked at 1.0x pitch-preserved playback; highway scrolls independently.
+        val clamped = if (speed.isFinite()) speed.coerceIn(0.5f, 1.5f) else 1.0f
+        playbackRate = clamped
+        jsSetTrackRateIfSupported(clamped.toDouble())
+    }
+
+    override fun seekTo(positionSec: Float) {
+        val safeSec = if (positionSec.isFinite()) positionSec.coerceAtLeast(0f) else 0f
+        pendingSeekSec = safeSec
+        lastRawPosSec = safeSec
+        stallSec = 0f
+        clock = KalmanAudioClock(safeSec)
+        if (prepared) {
+            jsSeekTrackIfSupported(safeSec.toDouble())
+        }
     }
 
     override fun pause() {
@@ -70,6 +114,8 @@ class WebAudioClockPlayer : AudioClockController {
 
     override fun stopAndReset() {
         pendingStart = false
+        playbackRate = 1.0f
+        pendingSeekSec = null
         WebHost.stopTrack()
         clock = KalmanAudioClock(0f)
         lastRawPosSec = 0f
@@ -78,7 +124,7 @@ class WebAudioClockPlayer : AudioClockController {
 
     override fun pollSmoothTimeSec(dt: Float): Float {
         if (!isPlaying) return clock.currentTimeSec
-        val predicted = clock.predict(dt)
+        val predicted = clock.predict(dt * playbackRate)
         val raw = WebHost.getTrackTimeSec()
         if (raw >= 0f && raw.isFinite()) {
             if (raw > lastRawPosSec + 1e-4f) {
@@ -89,7 +135,7 @@ class WebAudioClockPlayer : AudioClockController {
             }
             clock.update(raw, forceSnapIfFar = stallSec >= 0.25f)
         }
-        return maxOf(predicted, clock.currentTimeSec)
+        return clock.currentTimeSec
     }
 
     override fun prepareStandbyAsync(filePath: String, muted: Boolean) {
@@ -100,6 +146,8 @@ class WebAudioClockPlayer : AudioClockController {
         clock = KalmanAudioClock(0f)
         lastRawPosSec = 0f
         stallSec = 0f
+        playbackRate = 1.0f
+        pendingSeekSec = null
         prepared = true
         pendingStart = false
         WebHost.activateStandby()
@@ -109,8 +157,18 @@ class WebAudioClockPlayer : AudioClockController {
         errorListener = listener
     }
 
+    override fun setMuted(muted: Boolean) {
+        WebHost.setTrackMuted(muted)
+    }
+
     override fun release() {
+        prepared = false
         pendingStart = false
+        playbackRate = 1.0f
+        pendingSeekSec = null
+        lastRawPosSec = 0f
+        stallSec = 0f
+        clock = KalmanAudioClock(0f)
         WebHost.stopTrack()
     }
 }

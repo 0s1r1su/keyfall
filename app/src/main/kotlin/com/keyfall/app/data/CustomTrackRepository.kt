@@ -15,9 +15,11 @@ import com.keyfall.app.mir.GripMode
 import com.keyfall.app.mir.PhaseBChartSynthesizer
 import com.keyfall.app.util.AppLog
 import java.io.File
+import java.io.FileInputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipInputStream
 
 data class CustomTracksLoadOutcome(
     val tracks: List<Track>,
@@ -31,11 +33,210 @@ data class CustomTracksLoadOutcome(
  */
 class CustomTrackRepository(private val context: Context) {
 
-    private companion object {
-        const val TAG = "CustomTrackRepository"
-        const val LEGACY_BEATMAP_VERSION = 4
-        const val BEATMAP_VERSION = 5
-        const val CHART_FILE_SUFFIX = "_v2.kfchart"
+    internal companion object {
+        private const val TAG = "CustomTrackRepository"
+        private const val LEGACY_BEATMAP_VERSION = 4
+        private const val BEATMAP_VERSION = 5
+        private const val CHART_FILE_SUFFIX = "_v2.kfchart"
+
+        const val MAX_ZIP_SOURCE_BYTES = 100L * 1024L * 1024L
+        const val MAX_ZIP_ENTRIES = 512
+        const val MAX_ZIP_UNCOMPRESSED_BYTES = 120L * 1024L * 1024L
+        const val MAX_ZIP_ENTRY_BYTES = 80L * 1024L * 1024L
+        const val MAX_CHART_FILE_BYTES = 4L * 1024L * 1024L
+        const val MAX_COVER_FILE_BYTES = 8L * 1024L * 1024L
+
+        private val AUDIO_EXTENSIONS = setOf(
+            "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus",
+            "webm", "3gp", "amr", "aiff", "aif", "wma",
+        )
+        private val CHART_EXTENSIONS = setOf("osu", "sm", "ssc")
+        private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+
+        internal data class ExtractedOszBundle(
+            val audioFile: File,
+            val audioExtension: String,
+            val parsedCharts: List<ParsedExternalChart>,
+            val coverImageFile: File? = null,
+        )
+
+        internal fun hasZipMagic(file: File): Boolean {
+            if (!file.exists() || !file.isFile || file.length() < 4L) return false
+            val header = ByteArray(4)
+            return FileInputStream(file).use { input ->
+                val read = input.read(header)
+                ExternalChartImporter.isZipSignature(header, read)
+            }
+        }
+
+        internal fun extractOszArchive(
+            archiveFile: File,
+            extractDir: File,
+            maxEntries: Int = MAX_ZIP_ENTRIES,
+            maxTotalBytes: Long = MAX_ZIP_UNCOMPRESSED_BYTES,
+            maxEntryBytes: Long = MAX_ZIP_ENTRY_BYTES,
+        ): ExtractedOszBundle {
+            require(archiveFile.length() <= MAX_ZIP_SOURCE_BYTES) {
+                "Архив .osz превышает допустимый размер (100 МБ)"
+            }
+            if (!extractDir.exists()) extractDir.mkdirs()
+            val extractCanonical = extractDir.canonicalPath
+            val extractedAudioFiles = ArrayList<File>()
+            val extractedChartFiles = ArrayList<File>()
+            val extractedImageFiles = ArrayList<File>()
+            val buffer = ByteArray(16 * 1024)
+            var entryCount = 0
+            var totalUncompressedBytes = 0L
+
+            try {
+                ZipInputStream(FileInputStream(archiveFile).buffered()).use { zis ->
+                    while (true) {
+                        val entry = zis.nextEntry ?: break
+                        try {
+                            entryCount++
+                            require(entryCount <= maxEntries) {
+                                "В архиве слишком много файлов (максимум $maxEntries)"
+                            }
+                            if (entry.isDirectory) continue
+
+                            val rawEntryName = entry.name ?: continue
+                            require(!rawEntryName.contains('\u0000')) {
+                                "Небезопасное имя файла в архиве"
+                            }
+
+                            val normalizedName = rawEntryName.replace('\\', '/')
+                            val targetFile = File(extractDir, normalizedName)
+                            val targetCanonical = targetFile.canonicalPath
+                            require(targetCanonical.startsWith(extractCanonical + File.separator)) {
+                                "Небезопасный путь в архиве (Zip Slip): $rawEntryName"
+                            }
+
+                            val ext = targetFile.extension.lowercase()
+                            val isAudio = ext in AUDIO_EXTENSIONS
+                            val isChart = ext in CHART_EXTENSIONS
+                            val isImage = ext in IMAGE_EXTENSIONS
+                            if (!isAudio && !isChart && !isImage) continue
+
+                            val entryByteCap = when {
+                                isChart -> minOf(maxEntryBytes, MAX_CHART_FILE_BYTES)
+                                isImage -> minOf(maxEntryBytes, MAX_COVER_FILE_BYTES)
+                                else -> maxEntryBytes
+                            }
+                            targetFile.parentFile?.mkdirs()
+
+                            var entryBytes = 0L
+                            targetFile.outputStream().buffered().use { out ->
+                                while (true) {
+                                    val read = zis.read(buffer)
+                                    if (read <= 0) break
+                                    entryBytes += read.toLong()
+                                    totalUncompressedBytes += read.toLong()
+                                    require(entryBytes <= entryByteCap) {
+                                        "Файл в архиве превышает допустимый размер: ${targetFile.name}"
+                                    }
+                                    require(totalUncompressedBytes <= maxTotalBytes) {
+                                        "Распакованный архив превышает допустимый размер"
+                                    }
+                                    out.write(buffer, 0, read)
+                                }
+                            }
+
+                            if (isAudio) {
+                                extractedAudioFiles.add(targetFile)
+                            } else if (isChart) {
+                                extractedChartFiles.add(targetFile)
+                            } else {
+                                extractedImageFiles.add(targetFile)
+                            }
+                        } finally {
+                            zis.closeEntry()
+                        }
+                    }
+                }
+            } catch (e: IllegalArgumentException) {
+                throw e
+            } catch (e: Exception) {
+                throw IllegalArgumentException("Повреждённый или неподдерживаемый .osz/.zip архив", e)
+            }
+
+            require(extractedAudioFiles.isNotEmpty()) {
+                "В архиве .osz не найден поддерживаемый аудиофайл"
+            }
+
+            val parsedEntries = ArrayList<Pair<File, ParsedExternalChart>>()
+            for (chartFile in extractedChartFiles) {
+                val parsedList = try {
+                    ExternalChartImporter.parseChart(
+                        fileName = chartFile.name,
+                        content = chartFile.readText(Charsets.UTF_8),
+                    )
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "Skipping unreadable chart ${chartFile.name} in archive", e)
+                    emptyList()
+                }
+                for (chart in parsedList) {
+                    if (chart.notes.isNotEmpty()) {
+                        parsedEntries.add(chartFile to chart)
+                    }
+                }
+            }
+
+            val referencedAudioNames = parsedEntries
+                .map { it.second.audioFilename.replace('\\', '/').trim() }
+                .filter { it.isNotEmpty() }
+
+            val chosenAudio = findReferencedAudio(extractedAudioFiles, extractCanonical, referencedAudioNames)
+                ?: extractedAudioFiles.maxBy { it.length() }
+
+            val chosenRelPath = chosenAudio.canonicalPath
+                .removePrefix(extractCanonical + File.separator)
+                .replace('\\', '/')
+            val chosenName = chosenAudio.name
+
+            val matchingCharts = parsedEntries
+                .filter { (_, chart) ->
+                    val ref = chart.audioFilename.replace('\\', '/').trim()
+                    ref.isEmpty() ||
+                        ref.equals(chosenRelPath, ignoreCase = true) ||
+                        ref.substringAfterLast('/').equals(chosenName, ignoreCase = true)
+                }
+                .map { it.second }
+
+            val effectiveCharts = if (matchingCharts.isNotEmpty()) {
+                matchingCharts
+            } else {
+                parsedEntries.map { it.second }
+            }
+
+            val audioExt = chosenAudio.extension.lowercase().filter { it.isLetterOrDigit() }.ifBlank { "mp3" }.take(6)
+            val coverImageFile = extractedImageFiles.maxByOrNull { it.length() }
+            return ExtractedOszBundle(
+                audioFile = chosenAudio,
+                audioExtension = audioExt,
+                parsedCharts = effectiveCharts,
+                coverImageFile = coverImageFile,
+            )
+        }
+
+        private fun findReferencedAudio(
+            audioFiles: List<File>,
+            extractCanonical: String,
+            referencedNames: List<String>,
+        ): File? {
+            if (referencedNames.isEmpty()) return null
+            for (ref in referencedNames) {
+                val exact = audioFiles.firstOrNull { f ->
+                    val rel = f.canonicalPath.removePrefix(extractCanonical + File.separator).replace('\\', '/')
+                    rel.equals(ref, ignoreCase = true)
+                }
+                if (exact != null) return exact
+
+                val refBase = ref.substringAfterLast('/')
+                val byName = audioFiles.firstOrNull { it.name.equals(refBase, ignoreCase = true) }
+                if (byName != null) return byName
+            }
+            return null
+        }
     }
 
     private val tracksDir: File = File(context.filesDir, "custom_tracks").apply { mkdirs() }
@@ -107,7 +308,20 @@ class CustomTrackRepository(private val context: Context) {
                     if (entry.gripMode != unifiedGrip.name) {
                         deleteNonUnifiedChartsForTrack(entry.id, unifiedGrip)
                     }
-                    cachedChart
+                    if (ExternalChartImporter.hasVisualOverlaps(cachedChart, diff)) {
+                        val sanitized = ExternalChartImporter.sanitizeForKeyfall(cachedChart, diff)
+                        if (sanitized.isNotEmpty()) {
+                            runCatching {
+                                KfChartBinaryCodec.write(chartFile, sanitized, maxOf(durationSec, sanitized.last().let { it.timeSec + it.durationSec }), diff, unifiedGrip)
+                            }
+                            needsIndexUpdate = true
+                            sanitized
+                        } else {
+                            cachedChart
+                        }
+                    } else {
+                        cachedChart
+                    }
                 } else {
                     val mir = effectiveMirFile?.let { KfMirBinaryCodec.read(it) }
                     if (mir != null) {
@@ -345,39 +559,81 @@ class CustomTrackRepository(private val context: Context) {
         val effectiveGrip = GripMode.TWO_THUMB
         val id = "custom_${UUID.randomUUID().toString().take(8)}"
         val displayName = resolveDisplayName(uri)
-        val ext = displayName.substringAfterLast('.', "mp3")
+        val rawExt = displayName.substringAfterLast('.', "mp3")
             .lowercase()
             .filter { it.isLetterOrDigit() }
             .ifBlank { "mp3" }
             .take(6)
-        val destFile = File(tracksDir, "$id.$ext")
-        val destAbsPath = destFile.absolutePath
-        val mirFile = KfMirBinaryCodec.sidecarFileFor(destAbsPath)
-        val chartFile = KfChartBinaryCodec.chartFileFor(chartsDir, id, difficulty, effectiveGrip)
+        val tempImportFile = File(tracksDir, "$id.import_tmp")
+        val extractDir = File(tracksDir, "${id}_unzip")
+        var destFile = File(tracksDir, "$id.$rawExt")
+        val initialDestAbsPath = destFile.absolutePath
+        var destAbsPath = initialDestAbsPath
+        var mirFile = KfMirBinaryCodec.sidecarFileFor(destAbsPath)
+        val writtenChartFiles = ArrayList<File>()
+        val tempAbsPath = tempImportFile.absolutePath
 
         inFlightTrackIds.add(id)
-        inFlightImportPaths.add(destAbsPath)
+        inFlightImportPaths.add(tempAbsPath)
+        inFlightImportPaths.add(initialDestAbsPath)
         try {
             tracksDir.mkdirs()
             chartsDir.mkdirs()
             context.contentResolver.openInputStream(uri)?.use { input ->
-                destFile.outputStream().use { output ->
+                tempImportFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
             } ?: error("Не удалось открыть выбранный аудиофайл")
 
             onProgress(0.05f)
 
-            // Extract ID3 title & artist if present, fallback to clean filename
-            var title = displayName.substringBeforeLast('.').ifBlank { "Мой трек" }
-            var artist = "Свой трек"
+            val isArchive = rawExt == "osz" || rawExt == "zip" || hasZipMagic(tempImportFile)
+            if (!isArchive && rawExt !in AUDIO_EXTENSIONS) {
+                throw IllegalArgumentException(
+                    "Неподдерживаемый формат файла (.$rawExt). Выберите аудио (MP3, FLAC, WAV, OGG, M4A) или карту .osz / .zip"
+                )
+            }
+            var authoredCharts: List<ParsedExternalChart> = emptyList()
+            var preferredChartTitle = ""
+            var preferredChartArtist = ""
+            var bundleCoverFile: File? = null
+
+            if (isArchive) {
+                val bundle = extractOszArchive(tempImportFile, extractDir)
+                authoredCharts = bundle.parsedCharts
+                bundleCoverFile = bundle.coverImageFile
+                val newDestFile = File(tracksDir, "$id.${bundle.audioExtension}")
+                if (newDestFile.absolutePath != destAbsPath) {
+                    inFlightImportPaths.add(newDestFile.absolutePath)
+                }
+                destFile = newDestFile
+                destAbsPath = destFile.absolutePath
+                mirFile = KfMirBinaryCodec.sidecarFileFor(destAbsPath)
+                bundle.audioFile.copyTo(destFile, overwrite = true)
+
+                val previewChart = ExternalChartImporter.pickBestChartForDifficulty(authoredCharts, difficulty)
+                if (previewChart != null) {
+                    preferredChartTitle = previewChart.title.trim()
+                    preferredChartArtist = previewChart.artist.trim()
+                }
+                onProgress(0.14f)
+            } else {
+                if (!tempImportFile.renameTo(destFile)) {
+                    tempImportFile.copyTo(destFile, overwrite = true)
+                    tempImportFile.delete()
+                }
+            }
+
+            // Extract ID3 title & artist if present, fallback to chart metadata or clean filename
+            var title = preferredChartTitle.ifBlank { displayName.substringBeforeLast('.').ifBlank { "Мой трек" } }
+            var artist = preferredChartArtist.ifBlank { "Свой трек" }
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(destAbsPath)
                 val metaTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim()
                 val metaArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim()
-                if (!metaTitle.isNullOrBlank()) title = metaTitle
-                if (!metaArtist.isNullOrBlank()) artist = metaArtist
+                if (preferredChartTitle.isBlank() && !metaTitle.isNullOrBlank()) title = metaTitle
+                if (preferredChartArtist.isBlank() && !metaArtist.isNullOrBlank()) artist = metaArtist
             } catch (e: Exception) {
                 AppLog.w(TAG, "Failed to read metadata for imported audio $displayName", e)
             } finally {
@@ -388,23 +644,48 @@ class CustomTrackRepository(private val context: Context) {
                 }
             }
 
-            // Phase A: heavy DSP / beat grid / SSM extraction -> .kfmir v2
+            // Phase A: heavy DSP / beat grid / SSM extraction -> .kfmir v5 (live spectrum & drops even for .osz)
+            val analysisStartProgress = if (isArchive) 0.14f else 0.05f
             val mirData = AudioBeatAnalyzer.analyzePhaseA(
                 destFile,
                 useProMl,
-            ) { p -> onProgress(0.05f + p * 0.85f) }
+            ) { p -> onProgress(analysisStartProgress + p * (0.90f - analysisStartProgress)) }
 
             KfMirBinaryCodec.write(mirFile, mirData)
 
-            // Phase B: instant (< 10 ms) chart synthesis -> .kfchart v3 (unified)
-            val notes = PhaseBChartSynthesizer.synthesize(mirData, difficulty, effectiveGrip)
-            require(notes.isNotEmpty()) { "В файле не удалось распознать ритм" }
-
-            KfChartBinaryCodec.write(chartFile, notes, mirData.durationSec, difficulty, effectiveGrip)
+            // Phase B: persist authored charts from .osz into .kfchart (or synthesize from MIR on fallback)
+            val authoredByDifficulty = ExternalChartImporter.mapChartsToDifficulties(authoredCharts, difficulty)
+            val selectedAuthored = authoredByDifficulty[difficulty]
+            val notes = if (selectedAuthored != null && selectedAuthored.notes.isNotEmpty()) {
+                for ((mappedDiff, chart) in authoredByDifficulty) {
+                    if (chart.notes.isEmpty()) continue
+                    val targetChartFile = KfChartBinaryCodec.chartFileFor(chartsDir, id, mappedDiff, effectiveGrip)
+                    KfChartBinaryCodec.write(
+                        targetChartFile,
+                        chart.notes,
+                        maxOf(mirData.durationSec, chart.durationSec),
+                        mappedDiff,
+                        effectiveGrip,
+                    )
+                    writtenChartFiles.add(targetChartFile)
+                }
+                selectedAuthored.notes
+            } else {
+                val synthesized = PhaseBChartSynthesizer.synthesize(mirData, difficulty, effectiveGrip)
+                require(synthesized.isNotEmpty()) { "В файле не удалось распознать ритм" }
+                val chartFile = KfChartBinaryCodec.chartFileFor(chartsDir, id, difficulty, effectiveGrip)
+                KfChartBinaryCodec.write(chartFile, synthesized, mirData.durationSec, difficulty, effectiveGrip)
+                writtenChartFiles.add(chartFile)
+                synthesized
+            }
             onProgress(0.95f)
 
             val extractedArt = AlbumArtExtractor.extractAndCache(destFile)
+                ?: bundleCoverFile?.let { coverFile ->
+                    runCatching { AlbumArtExtractor.cacheFromImageBytes(destFile, coverFile.readBytes()) }.getOrNull()
+                }
             val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(difficulty)
+            val effectiveBpm = selectedAuthored?.primaryBpm?.takeIf { it > 0f } ?: mirData.primaryBpm
             val newTrack = Track(
                 id = id,
                 title = title,
@@ -436,7 +717,7 @@ class CustomTrackRepository(private val context: Context) {
                 albumBgTintArgb = extractedArt?.palette?.backgroundTintArgb,
                 albumArtChecked = true,
                 mirCachePath = mirFile.absolutePath,
-                primaryBpm = mirData.primaryBpm,
+                primaryBpm = effectiveBpm,
                 gripMode = effectiveGrip.name,
                 proMlUsed = mirData.proMlUsed,
                 noteCount = notes.size,
@@ -454,11 +735,19 @@ class CustomTrackRepository(private val context: Context) {
             mirPathByTrackId.remove(id)
             deleteIfExists(destFile, "failed import audio", id)
             deleteIfExists(mirFile, "failed import .kfmir", id)
-            deleteIfExists(chartFile, "failed import .kfchart", id)
+            for (chartFile in writtenChartFiles) {
+                deleteIfExists(chartFile, "failed import .kfchart", id)
+            }
             deleteIfExists(AlbumArtExtractor.artCacheFileFor(destAbsPath), "failed import album art", id)
             deleteIfExists(AlbumArtExtractor.paletteCacheFileFor(destAbsPath), "failed import album palette", id)
             throw e
         } finally {
+            deleteIfExists(tempImportFile, "temp import file", id)
+            if (extractDir.exists()) {
+                extractDir.deleteRecursively()
+            }
+            inFlightImportPaths.remove(tempAbsPath)
+            inFlightImportPaths.remove(initialDestAbsPath)
             inFlightImportPaths.remove(destAbsPath)
             inFlightTrackIds.remove(id)
         }
@@ -485,7 +774,18 @@ class CustomTrackRepository(private val context: Context) {
         val effectiveGrip = GripMode.TWO_THUMB
         val chartFile = KfChartBinaryCodec.chartFileFor(chartsDir, track.id, difficulty, effectiveGrip)
         val cached = KfChartBinaryCodec.read(chartFile, difficulty, effectiveGrip)
-        if (!cached.isNullOrEmpty()) return cached
+        if (!cached.isNullOrEmpty()) {
+            if (ExternalChartImporter.hasVisualOverlaps(cached, difficulty)) {
+                val sanitized = ExternalChartImporter.sanitizeForKeyfall(cached, difficulty)
+                if (sanitized.isNotEmpty()) {
+                    runCatching {
+                        KfChartBinaryCodec.write(chartFile, sanitized, maxOf(track.durationSec, sanitized.last().let { it.timeSec + it.durationSec }), difficulty, effectiveGrip)
+                    }
+                    return sanitized
+                }
+            }
+            return cached
+        }
 
         val audioPath = track.audioFilePath
         if (audioPath != null) {

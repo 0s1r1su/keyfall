@@ -205,7 +205,6 @@ private:
     float rawSfmRing_[kAuxRingSize]{};
 
     // Previous-frame SuperFlux state (zero heap alloc)
-    float prevP_[kMelBands]{};
     float prevHR_[kMelBands]{};
     float prevShortHist_[3][3]{};  // 3-frame (30 ms) history for symmetric short-window onset bell
     float prevChroma_[kChromaBins]{};
@@ -220,6 +219,7 @@ private:
     float currPWeight_[kMelBands]{};
     float medianTimeBuf_[kHpssTimeLen]{};
     float medianFreqBuf_[kHpssFreqLen]{};
+    float magLongScratch_[kLongBins]{};
     float magShortScratch_[kShortBins]{};
     float btMelScratch_[kBtMels]{};
     // Pitch salience uses long spectrum in-place via 53-MIDI buffer

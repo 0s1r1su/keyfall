@@ -54,6 +54,7 @@ object HoldTracker {
                 random = random,
                 isDropRush = isDropRush,
                 scoreScale = scoreScale,
+                showEarlyReleaseHint = tile.holdProgress < 0.72f,
             )
             return true
         }
@@ -107,6 +108,7 @@ object HoldTracker {
         random: Random,
         isDropRush: Boolean = false,
         scoreScale: Float = 1f,
+        showEarlyReleaseHint: Boolean = false,
     ) {
         if (tile.voiceId > 0) {
             synth.stopSustainedNote(tile.voiceId)
@@ -116,15 +118,15 @@ object HoldTracker {
         tile.holdingPointerX = -1f
         tile.offTrackSec = 0f
         tile.state = TileState.HIT
+        val endLane = tile.laneFAtProgress(tile.holdProgress)
+            .roundToInt()
+            .coerceIn(0, GameEngine.LANE_COUNT - 1)
         if (fullBonus) {
             val bonus = scoreKeeper.addHoldCompletionBonus(
                 isGold = tile.isGold,
                 isDropRush = isDropRush,
                 scoreScale = scoreScale,
             )
-            val endLane = tile.laneFAtProgress(tile.holdProgress)
-                .roundToInt()
-                .coerceIn(0, GameEngine.LANE_COUNT - 1)
             val useGold = scoreKeeper.isFever || tile.isGold
             effects.spawnFloatingLabel(
                 lane = endLane,
@@ -142,6 +144,15 @@ object HoldTracker {
                 centerXOverride = tile.centerXAtProgress(tile.holdProgress),
                 random = random,
             )
+        } else if (showEarlyReleaseHint) {
+            val releaseY = (tile.bottomY - tile.height * tile.holdProgress).coerceIn(0.14f, 0.85f)
+            effects.spawnFloatingLabel(
+                lane = endLane,
+                y = releaseY,
+                text = "РАНО",
+                isAccent = false,
+                isGold = false,
+            )
         }
     }
 
@@ -153,13 +164,14 @@ object HoldTracker {
         random: Random,
         isDropRush: Boolean = false,
         scoreScale: Float = 1f,
+        allowCompletionBonus: Boolean = true,
     ) {
         for (i in tiles.indices) {
             val tile = tiles[i]
             if (tile.state == TileState.HOLDING) {
                 finishHoldTile(
                     tile = tile,
-                    fullBonus = tile.holdProgress >= 0.78f,
+                    fullBonus = allowCompletionBonus && tile.holdProgress >= 0.78f,
                     synth = synth,
                     scoreKeeper = scoreKeeper,
                     effects = effects,

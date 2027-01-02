@@ -2,210 +2,165 @@ package com.keyfall.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.compose.runtime.Immutable
 import com.keyfall.app.game.PlaylistPlayOrder
-import com.keyfall.app.game.SpeedProgression
 import com.keyfall.app.mir.GripMode
 import com.keyfall.app.ui.theme.GameTheme
-import com.keyfall.app.ui.theme.currentDefaultGameTheme
 
 class ScoreRepository(context: Context) {
     companion object {
-        const val MIN_AUDIO_OFFSET_MS = -150
-        const val MAX_AUDIO_OFFSET_MS = 280
+        const val MIN_AUDIO_OFFSET_MS = CommonScoreStore.MIN_AUDIO_OFFSET_MS
+        const val MAX_AUDIO_OFFSET_MS = CommonScoreStore.MAX_AUDIO_OFFSET_MS
     }
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("keyfall_prefs", Context.MODE_PRIVATE)
 
-    fun getBestScore(trackId: String): Int = prefs.getInt("best_$trackId", 0)
+    private val store = CommonScoreStore(SharedPreferencesBackend(prefs))
 
-    fun saveScoreIfBest(trackId: String, score: Int): Boolean {
-        val prev = getBestScore(trackId)
-        if (score > prev) {
-            prefs.edit().putInt("best_$trackId", score).apply()
-            return true
+    private class SharedPreferencesBackend(
+        private val prefs: SharedPreferences,
+    ) : KeyValueBackend {
+        override fun getInt(key: String, default: Int): Int = prefs.getInt(key, default)
+
+        override fun putInt(key: String, value: Int) {
+            prefs.edit().putInt(key, value).apply()
         }
-        return false
-    }
 
-    fun getBestRank(trackId: String): TrackRank =
-        TrackRank.fromName(prefs.getString("rank_$trackId", null))
+        override fun getFloat(key: String, default: Float): Float = prefs.getFloat(key, default)
 
-    fun saveRankIfBest(trackId: String, rank: TrackRank) {
-        val prev = getBestRank(trackId)
-        if (rank.order > prev.order) {
-            prefs.edit().putString("rank_$trackId", rank.name).apply()
+        override fun putFloat(key: String, value: Float) {
+            prefs.edit().putFloat(key, value).apply()
         }
-    }
 
-    fun getBestCombo(): Int = prefs.getInt("best_combo", 0)
+        override fun getBoolean(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
 
-    fun saveComboIfBest(combo: Int) {
-        if (combo > getBestCombo()) {
-            prefs.edit().putInt("best_combo", combo).apply()
+        override fun putBoolean(key: String, value: Boolean) {
+            prefs.edit().putBoolean(key, value).apply()
         }
-    }
 
-    fun isSoundEnabled(): Boolean = prefs.getBoolean("sound_enabled", true)
+        override fun getString(key: String): String? = prefs.getString(key, null)
 
-    fun setSoundEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("sound_enabled", enabled).apply()
-    }
-
-    fun isHapticsEnabled(): Boolean = prefs.getBoolean("haptics_enabled", true)
-
-    fun setHapticsEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("haptics_enabled", enabled).apply()
-    }
-
-    fun isDarkTheme(): Boolean = prefs.getBoolean("dark_theme", false)
-
-    fun setDarkTheme(dark: Boolean) {
-        prefs.edit().putBoolean("dark_theme", dark).apply()
-    }
-
-    fun getGameTheme(): GameTheme {
-        val saved = prefs.getString("game_theme", null)
-        return GameTheme.entries.firstOrNull { it.name == saved } ?: currentDefaultGameTheme()
-    }
-
-    fun setGameTheme(theme: GameTheme) {
-        prefs.edit().putString("game_theme", theme.name).apply()
-    }
-
-    fun getPlaylistPlayOrder(): PlaylistPlayOrder {
-        val saved = prefs.getString("playlist_play_order", null)
-        return PlaylistPlayOrder.entries.firstOrNull { it.name == saved } ?: PlaylistPlayOrder.IN_ORDER
-    }
-
-    fun setPlaylistPlayOrder(order: PlaylistPlayOrder) {
-        prefs.edit().putString("playlist_play_order", order.name).apply()
-    }
-
-    fun getAudioOffsetMs(): Int = prefs.getInt("audio_offset_ms", 0).coerceIn(-150, 150)
-
-    fun setAudioOffsetMs(offsetMs: Int) {
-        prefs.edit().putInt("audio_offset_ms", offsetMs.coerceIn(-150, 150)).apply()
-    }
-
-    fun getAudioOffsetMsForProfile(profileName: String, defaultMs: Int = 0): Int {
-        val key = "audio_offset_profile_$profileName"
-        return if (prefs.contains(key)) {
-            prefs.getInt(key, defaultMs).coerceIn(MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS)
-        } else {
-            defaultMs.coerceIn(MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS)
+        override fun putString(key: String, value: String) {
+            prefs.edit().putString(key, value).apply()
         }
+
+        override fun contains(key: String): Boolean = prefs.contains(key)
+
+        override fun allKeys(): Set<String> = HashSet(prefs.all.keys)
     }
 
-    fun setAudioOffsetMsForProfile(profileName: String, offsetMs: Int) {
-        val clamped = offsetMs.coerceIn(MIN_AUDIO_OFFSET_MS, MAX_AUDIO_OFFSET_MS)
-        prefs.edit().putInt("audio_offset_profile_$profileName", clamped).apply()
-    }
+    fun getBestScore(trackId: String): Int = store.getBestScore(trackId)
 
-    fun getGripMode(): GripMode {
-        val saved = prefs.getString("grip_mode", null)
-        return GripMode.entries.firstOrNull { it.name == saved } ?: GripMode.TWO_THUMB
-    }
+    fun saveScoreIfBest(trackId: String, score: Int): Boolean = store.saveScoreIfBest(trackId, score)
 
-    fun setGripMode(mode: GripMode) {
-        prefs.edit().putString("grip_mode", mode.name).apply()
-    }
+    fun getBestRank(trackId: String): TrackRank = store.getBestRank(trackId)
 
-    fun isProMlAnalysisEnabled(): Boolean = prefs.getBoolean("pro_ml_enabled", true)
+    fun saveRankIfBest(trackId: String, rank: TrackRank) = store.saveRankIfBest(trackId, rank)
 
-    fun setProMlAnalysisEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean("pro_ml_enabled", enabled).apply()
-    }
+    fun getBestCombo(): Int = store.getBestCombo()
 
-    fun isTrackCompleted(trackId: String): Boolean =
-        prefs.getBoolean("completed_$trackId", false)
+    fun saveComboIfBest(combo: Int) = store.saveComboIfBest(combo)
 
-    fun markTrackCompleted(trackId: String) {
-        prefs.edit().putBoolean("completed_$trackId", true).apply()
-    }
+    fun isSoundEnabled(): Boolean = store.isSoundEnabled()
+
+    fun setSoundEnabled(enabled: Boolean) = store.setSoundEnabled(enabled)
+
+    fun isHapticsEnabled(): Boolean = store.isHapticsEnabled()
+
+    fun setHapticsEnabled(enabled: Boolean) = store.setHapticsEnabled(enabled)
+
+    fun isHitSoundsEnabled(): Boolean = store.isHitSoundsEnabled()
+
+    fun setHitSoundsEnabled(enabled: Boolean) = store.setHitSoundsEnabled(enabled)
+
+    fun isReduceMotion(): Boolean = store.isReduceMotion()
+
+    fun setReduceMotion(enabled: Boolean) = store.setReduceMotion(enabled)
+
+    fun isPerspective25D(): Boolean = store.isPerspective25D()
+
+    fun setPerspective25D(enabled: Boolean) = store.setPerspective25D(enabled)
+
+    fun getSynthTimbreIndex(): Int = store.getSynthTimbreIndex()
+
+    fun setSynthTimbreIndex(index: Int) = store.setSynthTimbreIndex(index)
+
+    fun getLaneKeys(): List<String> = store.getLaneKeys()
+
+    fun setLaneKeys(keys: List<String>) = store.setLaneKeys(keys)
+
+    fun isDarkTheme(): Boolean = store.isDarkTheme()
+
+    fun setDarkTheme(dark: Boolean) = store.setDarkTheme(dark)
+
+    fun getGameTheme(): GameTheme = store.getGameTheme()
+
+    fun setGameTheme(theme: GameTheme) = store.setGameTheme(theme)
+
+    fun getPlaylistPlayOrder(): PlaylistPlayOrder = store.getPlaylistPlayOrder()
+
+    fun setPlaylistPlayOrder(order: PlaylistPlayOrder) = store.setPlaylistPlayOrder(order)
+
+    fun getAudioOffsetMs(): Int = store.getAudioOffsetMs()
+
+    fun setAudioOffsetMs(offsetMs: Int) = store.setAudioOffsetMs(offsetMs)
+
+    fun getAudioOffsetMsForProfile(profileName: String, defaultMs: Int = 0): Int =
+        store.getAudioOffsetMsForProfile(profileName, defaultMs)
+
+    fun setAudioOffsetMsForProfile(profileName: String, offsetMs: Int) =
+        store.setAudioOffsetMsForProfile(profileName, offsetMs)
+
+    fun getGripMode(): GripMode = store.getGripMode()
+
+    fun setGripMode(mode: GripMode) = store.setGripMode(mode)
+
+    fun isProMlAnalysisEnabled(): Boolean = store.isProMlAnalysisEnabled()
+
+    fun setProMlAnalysisEnabled(enabled: Boolean) = store.setProMlAnalysisEnabled(enabled)
+
+    fun isTrackCompleted(trackId: String): Boolean = store.isTrackCompleted(trackId)
+
+    fun markTrackCompleted(trackId: String) = store.markTrackCompleted(trackId)
 
     fun getCompletedTrackIds(trackIds: Collection<String>): Set<String> =
-        trackIds.filterTo(LinkedHashSet()) { isTrackCompleted(it) }
+        store.getCompletedTrackIds(trackIds)
 
-    fun getAllCompletedTrackIds(): Set<String> {
-        val result = LinkedHashSet<String>()
-        for ((key, value) in prefs.all) {
-            if (key.startsWith("completed_") && value == true) {
-                result.add(key.removePrefix("completed_"))
-            }
-        }
-        return result
-    }
+    fun getAllCompletedTrackIds(): Set<String> = store.getAllCompletedTrackIds()
 
-    fun getPreferredStartSpeed(trackId: String): Float =
-        CompletionAndSpeedPolicy.clampStartSpeed(
-            prefs.getFloat("start_speed_$trackId", SpeedProgression.MIN_START_MULTIPLIER)
-        )
+    fun isTrackFullCombo(trackId: String): Boolean = store.isTrackFullCombo(trackId)
 
-    fun setPreferredStartSpeed(trackId: String, multiplier: Float) {
-        prefs.edit()
-            .putFloat("start_speed_$trackId", CompletionAndSpeedPolicy.clampStartSpeed(multiplier))
-            .apply()
-    }
+    fun isTrackAllPerfect(trackId: String): Boolean = store.isTrackAllPerfect(trackId)
 
-    fun getPlaylistBestScore(playlistId: String): Int =
-        prefs.getInt("playlist_best_score_$playlistId", 0)
+    fun markTrackFullCombo(trackId: String) = store.markTrackFullCombo(trackId)
 
-    fun savePlaylistScoreIfBest(playlistId: String, score: Int): Boolean {
-        val prev = getPlaylistBestScore(playlistId)
-        if (score > prev) {
-            prefs.edit().putInt("playlist_best_score_$playlistId", score).apply()
-            return true
-        }
-        return false
-    }
+    fun markTrackAllPerfect(trackId: String) = store.markTrackAllPerfect(trackId)
 
-    fun getPlaylistBestRank(playlistId: String): TrackRank =
-        TrackRank.fromName(prefs.getString("playlist_best_rank_$playlistId", null))
+    fun getFullComboTrackIds(): Set<String> = store.getFullComboTrackIds()
 
-    fun savePlaylistRankIfBest(playlistId: String, rank: TrackRank) {
-        val prev = getPlaylistBestRank(playlistId)
-        if (rank.order > prev.order) {
-            prefs.edit().putString("playlist_best_rank_$playlistId", rank.name).apply()
-        }
-    }
+    fun getAllPerfectTrackIds(): Set<String> = store.getAllPerfectTrackIds()
+
+    fun getPreferredStartSpeed(trackId: String): Float = store.getPreferredStartSpeed(trackId)
+
+    fun setPreferredStartSpeed(trackId: String, multiplier: Float) =
+        store.setPreferredStartSpeed(trackId, multiplier)
+
+    fun getPlaylistBestScore(playlistId: String): Int = store.getPlaylistBestScore(playlistId)
+
+    fun savePlaylistScoreIfBest(playlistId: String, score: Int): Boolean =
+        store.savePlaylistScoreIfBest(playlistId, score)
+
+    fun getPlaylistBestRank(playlistId: String): TrackRank = store.getPlaylistBestRank(playlistId)
+
+    fun savePlaylistRankIfBest(playlistId: String, rank: TrackRank) =
+        store.savePlaylistRankIfBest(playlistId, rank)
 
     fun loadLibraryStats(
         trackIds: Collection<String>,
         playlistIds: Collection<String>,
-    ): LibraryStatsSnapshot {
-        val bestScores = HashMap<String, Int>(trackIds.size)
-        val bestRanks = HashMap<String, TrackRank>(trackIds.size)
-        val completed = LinkedHashSet<String>()
-        val preferredSpeeds = HashMap<String, Float>(trackIds.size + playlistIds.size)
+    ): LibraryStatsSnapshot = store.loadLibraryStats(trackIds, playlistIds)
 
-        for (id in trackIds) {
-            bestScores[id] = getBestScore(id)
-            bestRanks[id] = getBestRank(id)
-            if (isTrackCompleted(id)) {
-                completed.add(id)
-            }
-            preferredSpeeds[id] = getPreferredStartSpeed(id)
-        }
+    fun exportBackupJson(): String = store.exportBackupJson()
 
-        val playlistBestScores = HashMap<String, Int>(playlistIds.size)
-        val playlistBestRanks = HashMap<String, TrackRank>(playlistIds.size)
-        for (pid in playlistIds) {
-            playlistBestScores[pid] = getPlaylistBestScore(pid)
-            playlistBestRanks[pid] = getPlaylistBestRank(pid)
-            val speedKey = "playlist_$pid"
-            preferredSpeeds[speedKey] = getPreferredStartSpeed(speedKey)
-        }
-
-        return LibraryStatsSnapshot(
-            bestScores = bestScores,
-            bestRanks = bestRanks,
-            playlistBestScores = playlistBestScores,
-            playlistBestRanks = playlistBestRanks,
-            completedTrackIds = completed,
-            preferredSpeeds = preferredSpeeds,
-            bestCombo = getBestCombo(),
-        )
-    }
+    fun importBackupJson(raw: String): BackupImportResult = store.importBackupJson(raw)
 }

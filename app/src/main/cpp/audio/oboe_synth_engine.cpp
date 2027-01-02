@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace keyfall::audio {
@@ -14,7 +15,10 @@ namespace {
 
 constexpr const char* kLogTag = "KeyfallAudio";
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kLn32 = 3.46573590279972654709;
 constexpr std::array<float, 3> kErrorFreqsHz = {123.47f, 130.81f, 185.0f};
+constexpr float kErrorGain = 0.18f;
+constexpr float kHitTickDecayThreshold = 30.0f;
 constexpr int32_t kMinValidSampleRate = 8000;
 constexpr int32_t kMaxReopenAttempts = 5;
 
@@ -61,26 +65,92 @@ void OboeSynthEngine::VoiceSlot::resetForNote(
     bool errorTone,
     float noteGain,
     float decayRate,
+    int32_t timbreId,
     int32_t sampleRate) noexcept {
     const int32_t safeSr = std::max(sampleRate, kMinValidSampleRate);
     const float safeFreq = (std::isfinite(freqHz) && freqHz >= 0.0f) ? freqHz : 0.0f;
     const float safeGain = (std::isfinite(noteGain) && noteGain >= 0.0f) ? noteGain : 0.0f;
     const float safeDecay = (std::isfinite(decayRate) && decayRate >= 0.0f) ? decayRate : 4.6f;
+    const int32_t clampedTimbre = std::clamp(timbreId, 0, 3);
+    const int32_t effectiveTimbre = (!errorTone && safeDecay >= kHitTickDecayThreshold) ? 0 : clampedTimbre;
+
+    // Continuous pitch register 0..1 spanning ~C2 (65.41 Hz) to ~C7 (2093 Hz)
+    const double ratio = std::clamp(static_cast<double>(safeFreq > 0.0f ? safeFreq : 261.63f) / 65.41, 0.25, 64.0);
+    const float pitch = std::clamp(static_cast<float>(std::log(ratio) / kLn32), 0.0f, 1.0f);
 
     active = true;
     dead = false;
     id = voiceId;
     phase01 = 0.0f;
     phaseInc01 = std::clamp(safeFreq / static_cast<float>(safeSr), 0.0f, 0.49f);
+    auxPhase01 = 0.0f;
     isSustained = sustained;
     isError = errorTone;
+    timbre = effectiveTimbre;
+    pitchNorm = pitch;
+    maxHarmonic = (phaseInc01 <= 0.0f) ? 0 : std::clamp(static_cast<int32_t>(0.48f / phaseInc01), 1, 7);
     elapsedSamples = 0;
-    attackSamples = std::max<int32_t>(1, static_cast<int32_t>(static_cast<float>(safeSr) * 0.005f));
+    hammerSamples = 0;
+    invHammerSamples = 0.0f;
+    uint32_t freqBits = 0u;
+    std::memcpy(&freqBits, &safeFreq, sizeof(freqBits));
+    hammerNoiseState = (static_cast<uint32_t>(voiceId) * 747796405u) ^ (freqBits * 2654435761u) ^ 0x9E3779B9u;
+    if (hammerNoiseState == 0u) hammerNoiseState = 0x13579BDFu;
+    hammerFilter = 0.0f;
+
+    float attackSec = 0.005f;
+    float timbreDecayMult = 1.0f;
+    float brightDecayRate = 6.5f;
+    auxPhaseInc01 = 0.0f;
+    auxEnabled = false;
+
+    if (!errorTone) {
+        switch (static_cast<SynthTimbre>(effectiveTimbre)) {
+            case SynthTimbre::GrandPiano:
+                attackSec = 0.005f;
+                timbreDecayMult = 1.0f;
+                brightDecayRate = 4.0f + 5.5f * pitch;
+                if (safeDecay < kHitTickDecayThreshold) {
+                    hammerSamples = std::max<int32_t>(1, static_cast<int32_t>(static_cast<float>(safeSr) * 0.0035f));
+                    invHammerSamples = 1.0f / static_cast<float>(hammerSamples);
+                }
+                break;
+            case SynthTimbre::RhodesEp:
+                attackSec = 0.006f;
+                timbreDecayMult = 0.78f;
+                brightDecayRate = 5.2f + 4.5f * pitch;
+                auxPhaseInc01 = 4.5f / static_cast<float>(safeSr);
+                auxEnabled = true;
+                break;
+            case SynthTimbre::MusicBox:
+                attackSec = 0.0025f;
+                timbreDecayMult = 1.30f;
+                brightDecayRate = 8.5f + 5.5f * pitch;
+                auxPhaseInc01 = (safeFreq * 2.756f) / static_cast<float>(safeSr);
+                auxEnabled = (auxPhaseInc01 > 0.0f && auxPhaseInc01 < 0.48f);
+                break;
+            case SynthTimbre::NeonSynth:
+                attackSec = 0.004f;
+                timbreDecayMult = 0.85f;
+                brightDecayRate = 4.8f + 3.5f * pitch;
+                auxPhaseInc01 = (safeFreq * 1.005f) / static_cast<float>(safeSr);
+                auxEnabled = (auxPhaseInc01 > 0.0f && auxPhaseInc01 < 0.48f);
+                break;
+        }
+    }
+
+    // Frequency-dependent decay: bass sings longer & warmer, treble decays faster & crisper
+    const float freqDecayMult = (errorTone || safeDecay >= kHitTickDecayThreshold)
+        ? 1.0f
+        : (0.58f + 1.07f * pitch);
+    const float effectiveDecay = safeDecay * freqDecayMult * timbreDecayMult;
+
+    attackSamples = std::max<int32_t>(1, static_cast<int32_t>(static_cast<float>(safeSr) * attackSec));
     gain = safeGain;
     env = 1.0f;
-    decayPerSample = static_cast<float>(std::exp(-static_cast<double>(safeDecay) / static_cast<double>(safeSr)));
+    decayPerSample = static_cast<float>(std::exp(-static_cast<double>(effectiveDecay) / static_cast<double>(safeSr)));
     bright = 1.0f;
-    brightDecayPerSample = static_cast<float>(std::exp(-6.5 / static_cast<double>(safeSr)));
+    brightDecayPerSample = static_cast<float>(std::exp(-static_cast<double>(brightDecayRate) / static_cast<double>(safeSr)));
     released = false;
     releaseGain = 1.0f;
     releaseStep = 0.0f;
@@ -93,10 +163,20 @@ void OboeSynthEngine::VoiceSlot::copyFromForSteal(const VoiceSlot& src, float st
     id = src.id;
     phase01 = src.phase01;
     phaseInc01 = src.phaseInc01;
+    auxPhase01 = src.auxPhase01;
+    auxPhaseInc01 = src.auxPhaseInc01;
+    auxEnabled = src.auxEnabled;
     isSustained = src.isSustained;
     isError = src.isError;
+    timbre = src.timbre;
+    pitchNorm = src.pitchNorm;
+    maxHarmonic = src.maxHarmonic;
     elapsedSamples = src.elapsedSamples;
     attackSamples = src.attackSamples;
+    hammerSamples = src.hammerSamples;
+    invHammerSamples = src.invHammerSamples;
+    hammerNoiseState = src.hammerNoiseState;
+    hammerFilter = src.hammerFilter;
     gain = src.gain;
     env = src.env;
     decayPerSample = src.decayPerSample;
@@ -130,40 +210,16 @@ OboeSynthEngine::SpectrumAnalyzer::SpectrumAnalyzer() {
 
 void OboeSynthEngine::SpectrumAnalyzer::reset(int32_t sampleRate) noexcept {
     sampleRate_ = std::max(sampleRate, kMinValidSampleRate);
-    ringWrite_ = 0;
-    hopCounter_ = 0;
-    // Update ~90 Hz visual spectrum cleanly across 48 kHz / 96 kHz / 44.1 kHz bursts
-    hopSize_ = std::clamp(sampleRate_ / 90, 128, kFftSize);
-    ring_.fill(0.0f);
     agcBassPeak_ = 0.12f;
     agcMidPeak_ = 0.10f;
     agcHighPeak_ = 0.06f;
 }
 
-void OboeSynthEngine::SpectrumAnalyzer::pushSamplesAndAnalyze(
-    const float* samples,
-    int32_t count,
-    float outBands[3],
-    bool& updated) noexcept {
-    updated = false;
-    for (int32_t i = 0; i < count; ++i) {
-        ring_[ringWrite_] = samples[i];
-        ringWrite_ = (ringWrite_ + 1) & (kFftSize - 1);
-        ++hopCounter_;
-        if (hopCounter_ >= hopSize_) {
-            hopCounter_ = 0;
-            computeFftBands(outBands);
-            updated = true;
-        }
-    }
-}
-
-void OboeSynthEngine::SpectrumAnalyzer::computeFftBands(float outBands[3]) noexcept {
-    // Copy circular buffer in chronological order with Hann window and bit reversal
+void OboeSynthEngine::SpectrumAnalyzer::analyzeWindow(const float samples[kFftSize], float outBands[3]) noexcept {
+    // Copy chronological window with Hann window and bit reversal
     for (int32_t i = 0; i < kFftSize; ++i) {
-        const int32_t idx = (ringWrite_ + i) & (kFftSize - 1);
         const int32_t rev = bitReverse_[i];
-        real_[rev] = ring_[idx] * window_[i];
+        real_[rev] = samples[i] * window_[i];
         imag_[rev] = 0.0f;
     }
 
@@ -243,6 +299,12 @@ OboeSynthEngine::OboeSynthEngine()
     for (int32_t i = 0; i < kWavetableSize; ++i) {
         sineTable_[i] = static_cast<float>(std::sin(2.0 * kPi * i / kWavetableSize));
     }
+    for (int32_t i = 0; i < kFftRingSize; ++i) {
+        fftRing_[i].store(0.0f, std::memory_order_relaxed);
+    }
+    for (int32_t b = 0; b < 3; ++b) {
+        cachedBands_[b].store(0.0f, std::memory_order_relaxed);
+    }
     configureForSampleRate(kDefaultSampleRate);
 }
 
@@ -312,9 +374,20 @@ void OboeSynthEngine::stop() {
         isLowLatency_.store(false, std::memory_order_relaxed);
     }
 
-    liveBass_.store(0.0f, std::memory_order_relaxed);
-    liveMid_.store(0.0f, std::memory_order_relaxed);
-    liveHigh_.store(0.0f, std::memory_order_relaxed);
+    for (int32_t i = 0; i < kFftRingSize; ++i) {
+        fftRing_[i].store(0.0f, std::memory_order_relaxed);
+    }
+    fftWritePos_.store(0u, std::memory_order_release);
+    fftMuteResetPending_.store(false, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> slock(spectrumMutex_);
+        lastFftReadPos_ = 0u;
+        lastSpectrumSampleRate_ = kDefaultSampleRate;
+        spectrum_.reset(kDefaultSampleRate);
+        cachedBands_[0].store(0.0f, std::memory_order_relaxed);
+        cachedBands_[1].store(0.0f, std::memory_order_relaxed);
+        cachedBands_[2].store(0.0f, std::memory_order_relaxed);
+    }
     readIndex_.store(writeIndex_.load(std::memory_order_relaxed), std::memory_order_release);
     forceClear_.store(false, std::memory_order_relaxed);
 }
@@ -434,7 +507,6 @@ void OboeSynthEngine::configureForSampleRate(int32_t sampleRate) noexcept {
     stealReleaseStep_ = 1.0f / std::max(1.0f, static_cast<float>(dspSampleRate_) * 0.005f);
     damperReleaseStep_ = 1.0f / std::max(1.0f, static_cast<float>(dspSampleRate_) * 0.14f);
     clearSlots();
-    spectrum_.reset(dspSampleRate_);
 }
 
 void OboeSynthEngine::requestReopen(oboe::Result error) {
@@ -519,8 +591,13 @@ void OboeSynthEngine::reopenWorkerLoop() {
 void OboeSynthEngine::setMuted(bool muted) noexcept {
     muted_.store(muted, std::memory_order_relaxed);
     if (muted) {
+        fftMuteResetPending_.store(true, std::memory_order_release);
         clear();
     }
+}
+
+void OboeSynthEngine::setTimbre(int32_t timbreId) noexcept {
+    timbre_.store(std::clamp(timbreId, 0, 3), std::memory_order_relaxed);
 }
 
 void OboeSynthEngine::playNote(float freqHz, float gain, float decayRate) {
@@ -571,9 +648,73 @@ void OboeSynthEngine::pollSpectrum(float outBands[3]) const noexcept {
         outBands[2] = 0.0f;
         return;
     }
-    outBands[0] = liveBass_.load(std::memory_order_relaxed);
-    outBands[1] = liveMid_.load(std::memory_order_relaxed);
-    outBands[2] = liveHigh_.load(std::memory_order_relaxed);
+
+    std::unique_lock<std::mutex> lock(spectrumMutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        outBands[0] = cachedBands_[0].load(std::memory_order_relaxed);
+        outBands[1] = cachedBands_[1].load(std::memory_order_relaxed);
+        outBands[2] = cachedBands_[2].load(std::memory_order_relaxed);
+        return;
+    }
+
+    const int32_t currentSr = sampleRate_.load(std::memory_order_relaxed);
+    if (currentSr >= kMinValidSampleRate && currentSr != lastSpectrumSampleRate_) {
+        lastSpectrumSampleRate_ = currentSr;
+        spectrum_.reset(currentSr);
+    }
+
+    if (fftMuteResetPending_.exchange(false, std::memory_order_acquire)) {
+        lastFftReadPos_ = fftWritePos_.load(std::memory_order_acquire);
+        spectrum_.reset(lastSpectrumSampleRate_);
+        cachedBands_[0].store(0.0f, std::memory_order_relaxed);
+        cachedBands_[1].store(0.0f, std::memory_order_relaxed);
+        cachedBands_[2].store(0.0f, std::memory_order_relaxed);
+        outBands[0] = 0.0f;
+        outBands[1] = 0.0f;
+        outBands[2] = 0.0f;
+        return;
+    }
+
+    const uint32_t writePos = fftWritePos_.load(std::memory_order_acquire);
+    const uint32_t delta = writePos - lastFftReadPos_;
+    const uint32_t minHop = static_cast<uint32_t>(std::clamp(lastSpectrumSampleRate_ / 120, 128, kFftHalf));
+    if (delta < minHop) {
+        outBands[0] = cachedBands_[0].load(std::memory_order_relaxed);
+        outBands[1] = cachedBands_[1].load(std::memory_order_relaxed);
+        outBands[2] = cachedBands_[2].load(std::memory_order_relaxed);
+        return;
+    }
+
+    lastFftReadPos_ = writePos;
+    const uint32_t start = writePos - static_cast<uint32_t>(kFftSize);
+    float windowSamples[kFftSize];
+    float peak = 0.0f;
+    for (int32_t i = 0; i < kFftSize; ++i) {
+        const float s = fftRing_[(start + static_cast<uint32_t>(i)) & kFftRingMask].load(std::memory_order_relaxed);
+        windowSamples[i] = s;
+        const float a = std::fabs(s);
+        if (a > peak) peak = a;
+    }
+
+    if (peak < 1.0e-5f) {
+        const float decay = std::pow(0.85f, static_cast<float>(std::min<uint32_t>(delta, kFftRingSize)) / 512.0f);
+        for (int32_t b = 0; b < 3; ++b) {
+            float v = cachedBands_[b].load(std::memory_order_relaxed) * decay;
+            if (v < 1.0e-4f) v = 0.0f;
+            cachedBands_[b].store(v, std::memory_order_relaxed);
+            outBands[b] = v;
+        }
+        return;
+    }
+
+    float bands[3] = {0.0f, 0.0f, 0.0f};
+    spectrum_.analyzeWindow(windowSamples, bands);
+    cachedBands_[0].store(bands[0], std::memory_order_relaxed);
+    cachedBands_[1].store(bands[1], std::memory_order_relaxed);
+    cachedBands_[2].store(bands[2], std::memory_order_relaxed);
+    outBands[0] = bands[0];
+    outBands[1] = bands[1];
+    outBands[2] = bands[2];
 }
 
 bool OboeSynthEngine::enqueueCommand(const SynthCommand& cmd) {
@@ -603,6 +744,7 @@ void OboeSynthEngine::drainCommands() noexcept {
     if (forceClear_.exchange(false, std::memory_order_acquire)) {
         clearSlots();
     }
+    const int32_t currentTimbre = timbre_.load(std::memory_order_relaxed);
     SynthCommand cmd{};
     while (dequeueCommand(cmd)) {
         switch (cmd.type) {
@@ -615,6 +757,7 @@ void OboeSynthEngine::drainCommands() noexcept {
                     false,
                     cmd.gain,
                     cmd.decayRate,
+                    currentTimbre,
                     dspSampleRate_);
                 break;
             }
@@ -627,6 +770,7 @@ void OboeSynthEngine::drainCommands() noexcept {
                     false,
                     cmd.gain,
                     cmd.decayRate,
+                    currentTimbre,
                     dspSampleRate_);
                 break;
             }
@@ -648,8 +792,9 @@ void OboeSynthEngine::drainCommands() noexcept {
                         freq,
                         false,
                         true,
-                        0.28f,
+                        kErrorGain,
                         7.5f,
+                        0,
                         dspSampleRate_);
                 }
                 break;
@@ -724,12 +869,16 @@ void OboeSynthEngine::renderFrames(float* outInterleaved, int32_t numFrames, int
     drainCommands();
 
     const int32_t totalSamples = numFrames * channelCount;
+    uint32_t wp = fftWritePos_.load(std::memory_order_relaxed);
+
     if (muted_.load(std::memory_order_relaxed)) {
         clearSlots();
         std::fill_n(outInterleaved, totalSamples, 0.0f);
-        liveBass_.store(0.0f, std::memory_order_relaxed);
-        liveMid_.store(0.0f, std::memory_order_relaxed);
-        liveHigh_.store(0.0f, std::memory_order_relaxed);
+        for (int32_t i = 0; i < numFrames; ++i) {
+            fftRing_[wp & kFftRingMask].store(0.0f, std::memory_order_relaxed);
+            ++wp;
+        }
+        fftWritePos_.store(wp, std::memory_order_release);
         return;
     }
 
@@ -743,20 +892,16 @@ void OboeSynthEngine::renderFrames(float* outInterleaved, int32_t numFrames, int
 
     if (!anyActive) {
         std::fill_n(outInterleaved, totalSamples, 0.0f);
-        const float decay = std::pow(0.85f, static_cast<float>(numFrames) / 512.0f);
-        liveBass_.store(liveBass_.load(std::memory_order_relaxed) * decay, std::memory_order_relaxed);
-        liveMid_.store(liveMid_.load(std::memory_order_relaxed) * decay, std::memory_order_relaxed);
-        liveHigh_.store(liveHigh_.load(std::memory_order_relaxed) * decay, std::memory_order_relaxed);
+        for (int32_t i = 0; i < numFrames; ++i) {
+            fftRing_[wp & kFftRingMask].store(0.0f, std::memory_order_relaxed);
+            ++wp;
+        }
+        fftWritePos_.store(wp, std::memory_order_release);
         return;
     }
 
-    // Stack buffer for mono spectrum analysis (zero heap allocation)
-    constexpr int32_t kSpecChunk = 256;
-    float monoChunk[kSpecChunk];
-    int32_t chunkIdx = 0;
-    float bands[3] = {0.0f, 0.0f, 0.0f};
-    bool specUpdated = false;
-
+    // Real-time-safe sample synthesis: zero sqrt/log/pow/FFT/locks/allocations.
+    // Only lock-free ring writes + atomic fftWritePos_ publish for off-RT pollSpectrum().
     for (int32_t i = 0; i < numFrames; ++i) {
         float mix = 0.0f;
         for (int32_t s = 0; s < kTotalSlots; ++s) {
@@ -790,22 +935,81 @@ void OboeSynthEngine::renderFrames(float* outInterleaved, int32_t numFrames, int
                 p3 -= 1.0f;
             }
 
+            const int32_t mh = slot.maxHarmonic;
             float sample = 0.0f;
             if (slot.isError) {
-                sample = (sampleSine(p) + 0.5f * sampleSine(p2) + 0.35f * sampleSine(p3)) * 0.6f;
+                sample = (sampleSine(p) +
+                    (mh >= 2 ? 0.5f * sampleSine(p2) : 0.0f) +
+                    (mh >= 3 ? 0.35f * sampleSine(p3) : 0.0f)) * 0.6f;
             } else {
-                const float p4 = wrapPhase01(p * 4.0f);
                 const float b = slot.bright;
-                sample = sampleSine(p) * 0.62f +
-                    sampleSine(p2) * 0.24f * (0.4f + 0.6f * b) +
-                    sampleSine(p3) * 0.10f * b +
-                    sampleSine(p4) * 0.04f * b;
+                switch (static_cast<SynthTimbre>(slot.timbre)) {
+                    case SynthTimbre::GrandPiano: {
+                        const float treble = slot.pitchNorm;
+                        const float p4 = wrapPhase01(p * 4.0f);
+                        float v = sampleSine(p) * (0.68f - 0.12f * treble);
+                        if (mh >= 2) v += sampleSine(p2) * 0.22f * (0.42f + 0.58f * b) * (0.85f + 0.30f * treble);
+                        if (mh >= 3) v += sampleSine(p3) * 0.09f * b * (0.75f + 0.55f * treble);
+                        if (mh >= 4) v += sampleSine(p4) * 0.04f * b * (0.50f + 1.00f * treble);
+                        if (slot.elapsedSamples < slot.hammerSamples) {
+                            const float t = static_cast<float>(slot.elapsedSamples) * slot.invHammerSamples;
+                            const float hEnv = 4.0f * t * (1.0f - t);
+                            slot.hammerNoiseState = slot.hammerNoiseState * 1664525u + 1013904223u;
+                            const float white = static_cast<float>((slot.hammerNoiseState >> 8) & 0xFFFFu) * (1.0f / 32768.0f) - 1.0f;
+                            slot.hammerFilter += 0.25f * (white - slot.hammerFilter);
+                            const float hammerGain = 0.14f + 0.04f * (1.0f - treble);
+                            v += slot.hammerFilter * hEnv * hammerGain;
+                        }
+                        sample = v;
+                        break;
+                    }
+                    case SynthTimbre::RhodesEp: {
+                        const float trem = 0.88f + 0.12f * sampleSine(slot.auxPhase01);
+                        float v = sampleSine(p) * 0.72f;
+                        if (mh >= 2) v += sampleSine(p2) * 0.20f * (0.35f + 0.65f * b);
+                        if (mh >= 3) v += sampleSine(p3) * 0.09f * (b * b);
+                        if (mh >= 7) v += sampleSine(wrapPhase01(p * 7.0f)) * 0.05f * (b * b);
+                        sample = v * trem;
+                        break;
+                    }
+                    case SynthTimbre::MusicBox: {
+                        float v = sampleSine(p) * 0.62f;
+                        if (slot.auxEnabled) v += sampleSine(slot.auxPhase01) * (0.28f * b * b);
+                        if (mh >= 4) v += sampleSine(wrapPhase01(p * 4.0f)) * (0.14f * b);
+                        if (mh >= 6) v += sampleSine(wrapPhase01(p * 6.0f)) * (0.06f * b * b);
+                        sample = v * 0.90f;
+                        break;
+                    }
+                    case SynthTimbre::NeonSynth: {
+                        float oscA = sampleSine(p) * 0.48f;
+                        if (mh >= 2) oscA += sampleSine(p2) * 0.24f * (0.45f + 0.55f * b);
+                        if (mh >= 3) oscA += sampleSine(p3) * 0.14f * b;
+                        if (mh >= 4) oscA += sampleSine(wrapPhase01(p * 4.0f)) * 0.08f * b;
+                        if (mh >= 5) oscA += sampleSine(wrapPhase01(p * 5.0f)) * 0.05f * b;
+                        float oscB = 0.0f;
+                        if (slot.auxEnabled) {
+                            const float ap = slot.auxPhase01;
+                            oscB = sampleSine(ap) * 0.45f;
+                            if (slot.auxPhaseInc01 * 2.0f < 0.48f) {
+                                float ap2 = ap * 2.0f;
+                                if (ap2 >= 1.0f) ap2 -= 1.0f;
+                                oscB += sampleSine(ap2) * 0.20f * (0.40f + 0.60f * b);
+                            }
+                        }
+                        sample = oscA * 0.66f + oscB * 0.34f;
+                        break;
+                    }
+                }
             }
 
             mix += sample * totalEnv * slot.gain;
 
             slot.phase01 += slot.phaseInc01;
             if (slot.phase01 >= 1.0f) slot.phase01 -= 1.0f;
+            if (slot.auxEnabled) {
+                slot.auxPhase01 += slot.auxPhaseInc01;
+                if (slot.auxPhase01 >= 1.0f) slot.auxPhase01 -= 1.0f;
+            }
             slot.env *= slot.decayPerSample;
             slot.bright *= slot.brightDecayPerSample;
             if (slot.bright < 1.0e-5f) slot.bright = 0.0f;
@@ -824,26 +1028,11 @@ void OboeSynthEngine::renderFrames(float* outInterleaved, int32_t numFrames, int
             }
         }
 
-        monoChunk[chunkIdx++] = shaped;
-        if (chunkIdx == kSpecChunk) {
-            spectrum_.pushSamplesAndAnalyze(monoChunk, chunkIdx, bands, specUpdated);
-            if (specUpdated) {
-                liveBass_.store(bands[0], std::memory_order_relaxed);
-                liveMid_.store(bands[1], std::memory_order_relaxed);
-                liveHigh_.store(bands[2], std::memory_order_relaxed);
-            }
-            chunkIdx = 0;
-        }
+        fftRing_[wp & kFftRingMask].store(shaped, std::memory_order_relaxed);
+        ++wp;
     }
 
-    if (chunkIdx > 0) {
-        spectrum_.pushSamplesAndAnalyze(monoChunk, chunkIdx, bands, specUpdated);
-        if (specUpdated) {
-            liveBass_.store(bands[0], std::memory_order_relaxed);
-            liveMid_.store(bands[1], std::memory_order_relaxed);
-            liveHigh_.store(bands[2], std::memory_order_relaxed);
-        }
-    }
+    fftWritePos_.store(wp, std::memory_order_release);
 }
 
 oboe::DataCallbackResult OboeSynthEngine::DataCallback::onAudioReady(
@@ -911,6 +1100,11 @@ Java_com_keyfall_app_audio_NativeOboeSynth_nativeIsLowLatency(JNIEnv* /* env */,
 JNIEXPORT void JNICALL
 Java_com_keyfall_app_audio_NativeOboeSynth_nativeSetMuted(JNIEnv* /* env */, jclass /* clazz */, jboolean muted) {
     keyfall::audio::getEngine().setMuted(muted == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_keyfall_app_audio_NativeOboeSynth_nativeSetTimbre(JNIEnv* /* env */, jclass /* clazz */, jint timbreId) {
+    keyfall::audio::getEngine().setTimbre(static_cast<int32_t>(timbreId));
 }
 
 JNIEXPORT void JNICALL

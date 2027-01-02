@@ -49,6 +49,15 @@ object KeyfallNetPostProcessor {
         return w
     }
 
+    fun normalizeBlendedLogits(sum: FloatArray, weights: FloatArray, emptyFallback: Float = -10f): FloatArray {
+        val out = FloatArray(sum.size)
+        for (i in sum.indices) {
+            val w = weights[i]
+            out[i] = if (w > 1e-6f) sum[i] / w else emptyFallback
+        }
+        return out
+    }
+
     fun snapDownbeatsToNearestBeat(
         downbeatsSec: FloatArray,
         beatsSec: FloatArray,

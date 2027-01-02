@@ -22,6 +22,7 @@ enum class Difficulty(val label: String) {
     MEDIUM("Средний"),
     HARD("Сложный"),
     ENDLESS("Бесконечный"),
+    EXPERT("Эксперт"),
 }
 
 @Immutable
@@ -44,9 +45,44 @@ data class Track(
     val albumPalette: AlbumPalette? = null,
 ) {
     val isCustomAudio: Boolean get() = audioFilePath != null && timedNotes.isNotEmpty()
+
+    /**
+     * Returns a copy of this track tuned for [selectedDifficulty], scaling synth speed
+     * bounds relative to its authored difficulty (or using audio speed defaults for custom tracks).
+     */
+    fun withDifficulty(selectedDifficulty: Difficulty): Track {
+        if (selectedDifficulty == difficulty) return this
+        if (isCustomAudio) {
+            val audioBase = ChartGenerator.defaultAudioBaseSpeed(selectedDifficulty)
+            return copy(
+                difficulty = selectedDifficulty,
+                baseSpeed = audioBase,
+                maxSpeed = audioBase * 1.6f,
+            )
+        }
+        val ratio = TrackLibrary.synthSpeedFactor(selectedDifficulty) /
+            TrackLibrary.synthSpeedFactor(difficulty)
+        val scaledBase = (baseSpeed * ratio).coerceIn(0.46f, 1.05f)
+        val scaledMax = maxOf(scaledBase + 0.50f, (maxSpeed * ratio).coerceIn(1.20f, 2.10f))
+        val scaledStep = (speedStepPerLap * ratio).coerceIn(0.08f, 0.22f)
+        return copy(
+            difficulty = selectedDifficulty,
+            baseSpeed = scaledBase,
+            maxSpeed = scaledMax,
+            speedStepPerLap = scaledStep,
+        )
+    }
 }
 
 object TrackLibrary {
+
+    internal fun synthSpeedFactor(difficulty: Difficulty): Float = when (difficulty) {
+        Difficulty.EASY -> 1.00f
+        Difficulty.MEDIUM -> 1.12f
+        Difficulty.ENDLESS -> 1.12f
+        Difficulty.HARD -> 1.28f
+        Difficulty.EXPERT -> 1.44f
+    }
 
     // Helper MIDI constants
     private const val C3 = 48; private const val D3 = 50; private const val E3 = 52; private const val F3 = 53; private const val Fs3 = 54

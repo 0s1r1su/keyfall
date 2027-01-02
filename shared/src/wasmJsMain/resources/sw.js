@@ -1,11 +1,13 @@
-const APP_CACHE = 'keyfall-shell-v2.0.0';
+const APP_CACHE = 'keyfall-shell-v3.0.0';
 const MODEL_CACHE = 'keyfall-models-v1';
 
 const PRECACHE_URLS = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './keyfall-pwa.js',
   './keyfall-host.js',
+  './mir-dsp-worker.js',
   './onnx-worker.js',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',
@@ -15,18 +17,20 @@ const PRECACHE_URLS = [
   './fonts/NotoSans-Regular.ttf',
   './fonts/NotoSans-Medium.ttf',
   './fonts/NotoSans-Bold.ttf',
-  './fonts/NotoSansMono-Regular.ttf',
-  './fonts/NotoSansSymbols-Regular.ttf',
-  './fonts/NotoSansSymbols2-Regular.ttf',
 ];
 
 self.addEventListener('install', (event) => {
-  self.skipWaiting();
   event.waitUntil(
     caches.open(APP_CACHE).then((cache) =>
       Promise.allSettled(PRECACHE_URLS.map((u) => cache.add(u)))
     )
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -56,8 +60,16 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // HTML navigations and manifest: NetworkFirst so updates propagate promptly
-  if (req.mode === 'navigate' || path.endsWith('/index.html') || path.endsWith('.webmanifest')) {
+  // HTML navigations, manifest, and unhashed shell JS: NetworkFirst so updates propagate promptly
+  if (
+    req.mode === 'navigate' ||
+    path.endsWith('/index.html') ||
+    path.endsWith('.webmanifest') ||
+    path.endsWith('/keyfall-pwa.js') ||
+    path.endsWith('/keyfall-host.js') ||
+    path.endsWith('/mir-dsp-worker.js') ||
+    path.endsWith('/onnx-worker.js')
+  ) {
     event.respondWith(networkFirst(req, APP_CACHE));
     return;
   }
@@ -102,6 +114,10 @@ async function networkFirst(req, cacheName) {
       const shell = await cache.match('./index.html');
       if (shell) return shell;
     }
-    throw new Error('Offline and not cached');
+    return new Response('Offline and not cached', {
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
   }
 }

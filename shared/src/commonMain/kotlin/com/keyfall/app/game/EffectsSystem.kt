@@ -16,6 +16,13 @@ data class Snowflake(
     var parallaxLayer: Int = 1,
 )
 
+data class JudgmentPopup(
+    var judgment: HitJudgment = HitJudgment.PERFECT,
+    var offsetMs: Float? = null,
+    var progress: Float = 1f,
+    var active: Boolean = false,
+)
+
 /**
  * Manages gameplay visual effects: pre-allocated 256-slot particle pool, zero-allocation
  * 72-slot parallax snowfall pool, ripples, floating score labels, lane flashes, wrong-tap marker,
@@ -49,6 +56,7 @@ class EffectsSystem {
     val floatingLabels = mutableListOf<FloatingLabel>()
     val laneFlashAlpha = FloatArray(GameEngine.LANE_COUNT)
     val laneFlashError = BooleanArray(GameEngine.LANE_COUNT)
+    val activeJudgment = JudgmentPopup()
     var wrongTapMarker: WrongTapMarker? = null
         private set
 
@@ -75,6 +83,18 @@ class EffectsSystem {
     var highwayPitchDeg: Float = 0f
     private var tiltPhaseRad: Float = 0f
 
+    var reduceMotion: Boolean = false
+
+    fun clearMotionEffects() {
+        screenShake = 0f
+        cameraShakeRemainingSec = 0f
+        cameraShakeAmplitudeDp = 0f
+        cameraShakeOffsetXDp = 0f
+        cameraShakeOffsetYDp = 0f
+        highwayTiltDeg = 0f
+        highwayPitchDeg = 0f
+    }
+
     val reactiveParticleScale: Float
         get() = 1f + fftBass * 0.85f + dropIntensity * 0.35f
 
@@ -95,6 +115,9 @@ class EffectsSystem {
         floatingLabels.clear()
         laneFlashAlpha.fill(0f)
         laneFlashError.fill(false)
+        activeJudgment.active = false
+        activeJudgment.progress = 1f
+        activeJudgment.offsetMs = null
         wrongTapMarker = null
         screenShake = 0f
         cameraShakeRemainingSec = 0f
@@ -116,6 +139,13 @@ class EffectsSystem {
     }
 
     fun triggerCameraShake(amplitudeDp: Float = 3.2f, durationSec: Float = 0.20f) {
+        if (reduceMotion) {
+            cameraShakeRemainingSec = 0f
+            cameraShakeAmplitudeDp = 0f
+            cameraShakeOffsetXDp = 0f
+            cameraShakeOffsetYDp = 0f
+            return
+        }
         cameraShakeAmplitudeDp = maxOf(cameraShakeAmplitudeDp, amplitudeDp.coerceIn(1.5f, 4.5f))
         cameraShakeMaxSec = durationSec.coerceIn(0.12f, 0.35f)
         cameraShakeRemainingSec = cameraShakeMaxSec
@@ -161,6 +191,13 @@ class EffectsSystem {
                 isGold = isGold,
             )
         )
+    }
+
+    fun showJudgment(judgment: HitJudgment, offsetMs: Float? = null) {
+        activeJudgment.judgment = judgment
+        activeJudgment.offsetMs = offsetMs?.takeIf { it.isFinite() }
+        activeJudgment.progress = 0f
+        activeJudgment.active = true
     }
 
     fun showWrongTapMarker(lane: Int, normalizedY: Float, tileHeight: Float) {
@@ -215,26 +252,34 @@ class EffectsSystem {
         return recycled
     }
 
-    fun update(dt: Float, isFever: Boolean, isPlaying: Boolean) {
+    fun update(dt: Float, isFever: Boolean, isPlaying: Boolean, isGameOver: Boolean = false) {
         for (i in 0 until GameEngine.LANE_COUNT) {
             if (laneFlashAlpha[i] > 0f) {
                 laneFlashAlpha[i] = (laneFlashAlpha[i] - dt * 3.8f).coerceAtLeast(0f)
             }
         }
-        if (screenShake > 0f) {
-            screenShake = (screenShake - dt * 4.5f).coerceAtLeast(0f)
-        }
-        if (cameraShakeRemainingSec > 0f) {
-            cameraShakeRemainingSec = (cameraShakeRemainingSec - dt).coerceAtLeast(0f)
-            cameraShakePhaseRad += dt * 48f
-            val decay = (cameraShakeRemainingSec / cameraShakeMaxSec).coerceIn(0f, 1f)
-            val mag = cameraShakeAmplitudeDp * decay
-            cameraShakeOffsetXDp = sin(cameraShakePhaseRad) * mag
-            cameraShakeOffsetYDp = cos(cameraShakePhaseRad * 1.37f) * mag * 0.75f
-            if (cameraShakeRemainingSec <= 0f) {
-                cameraShakeAmplitudeDp = 0f
-                cameraShakeOffsetXDp = 0f
-                cameraShakeOffsetYDp = 0f
+        if (reduceMotion) {
+            screenShake = 0f
+            cameraShakeRemainingSec = 0f
+            cameraShakeAmplitudeDp = 0f
+            cameraShakeOffsetXDp = 0f
+            cameraShakeOffsetYDp = 0f
+        } else {
+            if (screenShake > 0f) {
+                screenShake = (screenShake - dt * 4.5f).coerceAtLeast(0f)
+            }
+            if (cameraShakeRemainingSec > 0f) {
+                cameraShakeRemainingSec = (cameraShakeRemainingSec - dt).coerceAtLeast(0f)
+                cameraShakePhaseRad += dt * 48f
+                val decay = (cameraShakeRemainingSec / cameraShakeMaxSec).coerceIn(0f, 1f)
+                val mag = cameraShakeAmplitudeDp * decay
+                cameraShakeOffsetXDp = sin(cameraShakePhaseRad) * mag
+                cameraShakeOffsetYDp = cos(cameraShakePhaseRad * 1.37f) * mag * 0.75f
+                if (cameraShakeRemainingSec <= 0f) {
+                    cameraShakeAmplitudeDp = 0f
+                    cameraShakeOffsetXDp = 0f
+                    cameraShakeOffsetYDp = 0f
+                }
             }
         }
         updateSnowfall(dt, isPlaying)
@@ -248,7 +293,14 @@ class EffectsSystem {
             speedBannerAlpha = (speedBannerAlpha - dt * 0.52f).coerceAtLeast(0f)
         }
         wrongTapMarker?.let { marker ->
-            marker.alpha = (marker.alpha - dt * 1.1f).coerceAtLeast(0.35f)
+            if (isGameOver) {
+                marker.alpha = (marker.alpha - dt * 1.1f).coerceAtLeast(0.35f)
+            } else {
+                marker.alpha = (marker.alpha - dt * 1.8f).coerceAtLeast(0f)
+                if (marker.alpha <= 0.01f) {
+                    wrongTapMarker = null
+                }
+            }
         }
 
         val rippleIter = ripples.iterator()
@@ -278,6 +330,14 @@ class EffectsSystem {
             l.progress += dt * 1.75f
             if (l.progress >= 1f) labelIter.remove()
         }
+
+        if (activeJudgment.active) {
+            activeJudgment.progress += dt * 1.45f
+            if (activeJudgment.progress >= 1f) {
+                activeJudgment.progress = 1f
+                activeJudgment.active = false
+            }
+        }
     }
 
     fun updateAudioReactivity(
@@ -300,7 +360,10 @@ class EffectsSystem {
         val dropRate = if (dTarget > dropIntensity) 4.2f else 2.4f
         dropIntensity += (dTarget - dropIntensity) * (dt * dropRate).coerceAtMost(1f)
 
-        if (isPlaying && (dropIntensity > 0.02f || fftBass > 0.50f)) {
+        if (reduceMotion) {
+            highwayTiltDeg = 0f
+            highwayPitchDeg = 0f
+        } else if (isPlaying && (dropIntensity > 0.02f || fftBass > 0.50f)) {
             tiltPhaseRad += dt * (2.4f + dropIntensity * 2.1f)
             val bassSway = ((fftBass - 0.50f).coerceAtLeast(0f) / 0.50f) * 0.85f
             val targetTilt = sin(tiltPhaseRad) * (dropIntensity * 3.8f + bassSway)

@@ -181,7 +181,7 @@ class SynthChartFeeder(
         return if (track.isEndless) {
             generateBalancedEndlessBatch(count = GameEngine.ENDLESS_NOTES_PER_LAP)
         } else {
-            ChartGenerator.generateSynthChart(track, seed = random.nextLong())
+            ChartGenerator.generateSynthChart(track, seed = track.id.hashCode().toLong())
         }
     }
 

@@ -12,7 +12,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -44,12 +47,13 @@ fun ImportTrackOverlay(
 ) {
     val colors = KeyfallTheme.colors
     var selectedDiff by remember { mutableStateOf(Difficulty.MEDIUM) }
-    val options = remember {
+    val optionRows = remember {
         listOf(
             Difficulty.EASY to "Спокойный ритм",
             Difficulty.MEDIUM to "Сбалансированно",
             Difficulty.HARD to "Максимум нот",
-        )
+            Difficulty.EXPERT to "4 пальца · Профи",
+        ).chunked(2)
     }
 
     Box(
@@ -66,7 +70,10 @@ fun ImportTrackOverlay(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp)
+                .widthIn(max = 460.dp)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -98,7 +105,7 @@ fun ImportTrackOverlay(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "MP3, FLAC, WAV, OGG или M4A · Приложение разберёт ритм и синхронизирует плитки с песней.",
+                    text = "MP3 · FLAC · WAV · OGG · M4A · OSZ · Авто-разбор ритма или авторские карты из .osz.",
                     fontSize = 13.sp,
                     color = colors.textMuted,
                     lineHeight = 18.sp,
@@ -115,40 +122,45 @@ fun ImportTrackOverlay(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    options.forEach { (diff, subtitle) ->
-                        val active = selectedDiff == diff
-                        Surface(
-                            onClick = { selectedDiff = diff },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (active) colors.accentSoft else colors.surface,
-                            border = BorderStroke(
-                                width = if (active) 1.5.dp else 1.dp,
-                                color = if (active) colors.accent else colors.hairline,
-                            ),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
+                optionRows.forEachIndexed { rowIdx, rowOptions ->
+                    if (rowIdx > 0) Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        rowOptions.forEach { (diff, subtitle) ->
+                            val active = selectedDiff == diff
+                            Surface(
+                                onClick = { selectedDiff = diff },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (active) colors.accentSoft else colors.surface,
+                                border = BorderStroke(
+                                    width = if (active) 1.5.dp else 1.dp,
+                                    color = if (active) colors.accent else colors.hairline,
+                                ),
                             ) {
-                                Text(
-                                    text = diff.label,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (active) colors.accent else colors.textPrimary,
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = subtitle,
-                                    fontSize = 9.sp,
-                                    color = colors.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Column(
+                                    modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = diff.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (active) colors.accent else colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = subtitle,
+                                        fontSize = 10.sp,
+                                        color = colors.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -214,7 +226,7 @@ fun ImportTrackOverlay(
                         contentColor = colors.buttonFg,
                     ),
                 ) {
-                    Text("Выбрать аудиофайл", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("Выбрать аудио или .osz", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(

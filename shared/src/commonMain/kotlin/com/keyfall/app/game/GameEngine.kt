@@ -12,6 +12,7 @@ import com.keyfall.app.audio.AudioSpectrumTimeline
 import com.keyfall.app.audio.PianoSynth
 import com.keyfall.app.data.CommonKfMirCodec
 import com.keyfall.app.data.TrackRank
+import com.keyfall.app.ui.AudioOffsetLimits
 import com.keyfall.app.util.AppLog
 import com.keyfall.app.util.currentTimeMillis
 import com.keyfall.app.util.format2f
@@ -173,13 +174,15 @@ data class WrongTapMarker(
 class GameEngine(
     track: Track,
     private val synth: PianoSynth,
-    private val audioOffsetMs: Int = 0,
+    audioOffsetMs: Int = 0,
     var onHapticTick: ((strong: Boolean) -> Unit)? = null,
     var onGameFinished: ((score: Int, maxCombo: Int, rank: TrackRank) -> Boolean)? = null,
     private val audioPlayer: AudioClockController? = null,
     private val launchConfig: GameLaunchConfig? = null,
     var onTrackCompleted: ((String) -> Unit)? = null,
     var onHapticCue: ((HapticCue) -> Unit)? = null,
+    hitSoundsEnabled: Boolean = true,
+    reduceMotion: Boolean = false,
 ) {
     companion object {
         private const val TAG = "GameEngine"
@@ -195,7 +198,7 @@ class GameEngine(
         private const val AUDIO_HIT_PADDING = 0.075f
         private const val SYNTH_BOTTOM_GRACE = 0.115f
         private const val AUDIO_BOTTOM_GRACE = 0.130f
-        private const val MAX_BOTTOM_GRACE = 0.145f
+        private const val MAX_BOTTOM_GRACE = 0.22f
         private const val HIT_TIMING_WINDOW_SEC = 0.145f
         private const val AUDIO_TIMING_WINDOW_SEC = 0.165f
         internal const val AUDIO_LOOKAHEAD_SEC = 2.8f
@@ -249,6 +252,30 @@ class GameEngine(
     val startInEndless: Boolean
         get() = effectiveLaunchConfig.startInEndless
 
+    val practiceConfig: PracticeConfig?
+        get() = effectiveLaunchConfig.practiceConfig
+
+    val isPracticeMode: Boolean
+        get() = practiceConfig != null
+
+    val isAutoPlay: Boolean
+        get() = practiceConfig?.autoPlay == true
+
+    val practiceTempoMultiplier: Float
+        get() = practiceConfig?.audioTempoMultiplier ?: 1.0f
+
+    private val practiceStartFrac: Float
+        get() = practiceConfig?.startFrac ?: 0f
+
+    private val practiceEndFrac: Float
+        get() = practiceConfig?.endFrac ?: 1f
+
+    private val isNoFailMode: Boolean
+        get() = chillMode || isPracticeMode
+
+    var practiceLoopCount by mutableIntStateOf(1)
+        private set
+
     val activeModifiers: Set<GameplayModifier>
         get() = effectiveLaunchConfig.modifiers
 
@@ -284,6 +311,26 @@ class GameEngine(
     var canContinueEndless by mutableStateOf(false)
         private set
 
+    private var _hitSoundsEnabled by mutableStateOf(hitSoundsEnabled)
+    val hitSoundsEnabled: Boolean
+        get() = _hitSoundsEnabled
+
+    private var _reduceMotion by mutableStateOf(reduceMotion)
+    val reduceMotion: Boolean
+        get() = _reduceMotion
+
+    var resumeCountdownSec by mutableFloatStateOf(0f)
+        private set
+
+    private var resumeCountdownDurationSec: Float = 1.8f
+
+    val resumeCountdownStep: Int
+        get() {
+            if (resumeCountdownSec <= 0f) return 0
+            val denom = resumeCountdownDurationSec.coerceAtLeast(0.01f)
+            return kotlin.math.ceil((resumeCountdownSec / denom) * 3f).toInt().coerceIn(1, 3)
+        }
+
     var loopTransitionRemainingSec by mutableFloatStateOf(0f)
         private set
 
@@ -305,6 +352,12 @@ class GameEngine(
     val perfectHits: Int
         get() = scoreKeeper.perfectHits
 
+    val greatHits: Int
+        get() = scoreKeeper.greatHits
+
+    val goodHits: Int
+        get() = scoreKeeper.goodHits
+
     val totalHits: Int
         get() = scoreKeeper.totalHits
 
@@ -314,11 +367,14 @@ class GameEngine(
     val feverBarProgress: Float
         get() = scoreKeeper.feverBarProgress
 
+    val isEligibleForRecords: Boolean
+        get() = !isPracticeMode && !isAutoPlay
+
     val isFullCombo: Boolean
-        get() = scoreKeeper.isFullCombo
+        get() = isEligibleForRecords && missCount == 0 && scoreKeeper.isFullCombo
 
     val isAllPerfect: Boolean
-        get() = scoreKeeper.isAllPerfect
+        get() = isEligibleForRecords && missCount == 0 && scoreKeeper.isAllPerfect
 
     val hitOffsetsMs: List<Float>
         get() = scoreKeeper.hitOffsetsMs
@@ -327,6 +383,9 @@ class GameEngine(
         get() = scoreKeeper.averageHitOffsetMs
 
     private var chillMissedPrimaryCount: Int = 0
+    private var practiceStartNoteIdx: Int = 0
+    private var practiceEndNoteIdx: Int = 0
+    private var practiceSynthBaseHits: Int = 0
 
     var lap by mutableIntStateOf(1)
         private set
@@ -409,11 +468,36 @@ class GameEngine(
 
     private var nextTileId = 1L
 
+    private val holdBackupPointers = HashMap<Long, LinkedHashMap<Long, Float>>()
+    private val autoPlayPointerMap = HashMap<Long, Long>()
+    private var nextAutoPlayPointerId = 900_000L
+
     // Audio-clock state for custom MP3/FLAC/WAV/OGG tracks
+    private var audioOffsetMs: Int = audioOffsetMs.coerceIn(
+        AudioOffsetLimits.MIN_AUDIO_OFFSET_MS,
+        AudioOffsetLimits.MAX_AUDIO_OFFSET_MS,
+    )
     private var audioClockSec = -1.45f
     private var audioStarted = false
     private var standbyRequested = false
     private var pendingStandbyActivation = false
+
+    val currentAudioOffsetMs: Int
+        get() = audioOffsetMs
+
+    /**
+     * Applies a live audio-output latency offset (e.g. switching Bluetooth/headphones mid-track)
+     * without restarting playback.
+     */
+    fun updateAudioOffsetMs(offsetMs: Int) {
+        val clamped = offsetMs.coerceIn(
+            AudioOffsetLimits.MIN_AUDIO_OFFSET_MS,
+            AudioOffsetLimits.MAX_AUDIO_OFFSET_MS,
+        )
+        if (audioOffsetMs == clamped) return
+        audioOffsetMs = clamped
+        frameTick++
+    }
 
     // Real-time FFT & drop modifier state
     private val spectrumBandsScratch = FloatArray(3)
@@ -446,10 +530,23 @@ class GameEngine(
         get() = scoreKeeper.accuracyPct
 
     init {
+        effects.reduceMotion = reduceMotion
         audioPlayer?.setErrorListener { message ->
             audioError = message
         }
         reset()
+    }
+
+    fun setHitSoundsEnabled(enabled: Boolean) {
+        _hitSoundsEnabled = enabled
+    }
+
+    fun setReduceMotion(enabled: Boolean) {
+        _reduceMotion = enabled
+        effects.reduceMotion = enabled
+        if (enabled) {
+            effects.clearMotionEffects()
+        }
     }
 
     fun dismissAudioError() {
@@ -482,8 +579,12 @@ class GameEngine(
 
         Snapshot.withMutableSnapshot {
             tiles.clear()
+            holdBackupPointers.clear()
+            autoPlayPointerMap.clear()
             effects.reset()
+            effects.reduceMotion = reduceMotion
             scoreKeeper.reset()
+            finishForkReportedScore = null
             playlistController.reset()
             val startTrack = playlistController.currentTrack
 
@@ -493,6 +594,7 @@ class GameEngine(
             synthFeeder.setTrack(startTrack)
             audioFeeder.setTrack(startTrack)
 
+            resumeCountdownSec = 0f
             loopTransitionRemainingSec = 0f
             pendingStandbyActivation = false
             standbyRequested = false
@@ -502,13 +604,21 @@ class GameEngine(
             gameOverReason = null
             canContinueEndless = false
             chillMissedPrimaryCount = 0
+            practiceLoopCount = 1
+            practiceStartNoteIdx = 0
+            practiceEndNoteIdx = 0
+            practiceSynthBaseHits = 0
             shieldCharges = if (GameplayModifier.SHIELD in activeModifiers) 1 else 0
             shieldSavedCount = 0
             isDropRush = false
             isDropBuildup = false
             lap = 1
-            isEndlessMode = startTrack.isEndless || effectiveLaunchConfig.startInEndless
-            melodyProgress = 0f
+            isEndlessMode = if (isPracticeMode) {
+                false
+            } else {
+                startTrack.isEndless || effectiveLaunchConfig.startInEndless
+            }
+            melodyProgress = if (isPracticeMode) practiceStartFrac else 0f
             isNewRecord = false
             achievedRank = TrackRank.NONE
             speedBannerText = null
@@ -527,10 +637,18 @@ class GameEngine(
                 activeSpectrumTimeline = loadSpectrumForTrack(startTrack)
                 dropZones = computeDropZonesForTrack(startTrack, activeSpectrumTimeline, isEndlessMode)
                 currentSpeed = startTrack.baseSpeed * playbackRate
-                val firstBeatTimeSec = startTrack.timedNotes.firstOrNull()?.timeSec ?: 0f
-                audioClockSec = audioFeeder.computeAudioLeadInSec(
+                val startSec = if (isPracticeMode) practiceStartSec(startTrack) else 0f
+                if (isPracticeMode) {
+                    audioPlayer?.setPlaybackSpeed(practiceTempoMultiplier)
+                    if (startSec > 0f) {
+                        audioPlayer?.seekTo(startSec)
+                    }
+                }
+                val firstBeatTimeSec = startTrack.timedNotes
+                    .firstOrNull { it.timeSec >= startSec - 0.001f }?.timeSec ?: startSec
+                audioClockSec = startSec + audioFeeder.computeAudioLeadInSec(
                     audioOffsetMs = audioOffsetMs,
-                    firstBeatTimeSec = firstBeatTimeSec,
+                    firstBeatTimeSec = (firstBeatTimeSec - startSec).coerceAtLeast(0f),
                     highwaySpeed = currentSpeed,
                 )
 
@@ -541,18 +659,25 @@ class GameEngine(
                     highwaySpeed = currentSpeed,
                     tiles = tiles,
                 ) { nextTileId++ }
+                if (isPracticeMode) {
+                    pruneAudioTilesOutsidePracticeWindow()
+                }
             } else {
                 activeSpectrumTimeline = null
                 dropZones = computeDropZonesForTrack(startTrack, null, isEndlessMode)
-                currentSpeed = SpeedProgression.computeSynthSpeed(
-                    baseSpeed = startTrack.baseSpeed,
-                    maxSpeed = startTrack.maxSpeed,
-                    speedStepPerLap = startTrack.speedStepPerLap,
-                    startMultiplier = userHighwaySpeedMultiplier,
-                    lap = 1,
-                    lapProgress = 0f,
+                currentSpeed = computeTargetSynthSpeed(
+                    targetTrack = startTrack,
+                    lapValue = 1,
+                    lapProgress = if (isPracticeMode) practiceStartFrac else 0f,
                 )
                 synthFeeder.reset()
+                if (isPracticeMode) {
+                    val totalNotes = startTrack.notes.size.coerceAtLeast(1)
+                    practiceStartNoteIdx = (practiceStartFrac * totalNotes).toInt().coerceIn(0, (totalNotes - 1).coerceAtLeast(0))
+                    practiceEndNoteIdx = kotlin.math.ceil(practiceEndFrac * totalNotes).toInt()
+                        .coerceIn(practiceStartNoteIdx + 1, totalNotes)
+                    skipSynthPrimaryEvents(practiceStartNoteIdx)
+                }
                 synthFeeder.spawnStartTile(bottomY = 0.88f, tiles = tiles) { nextTileId++ }
                 synthFeeder.spawnUpTo(horizon = -1.2f, tiles = tiles) { nextTileId++ }
             }
@@ -573,7 +698,7 @@ class GameEngine(
         if (track.isCustomAudio) {
             val rawProgress = if (!isEndlessMode) melodyProgress else 0f
             val baseMult = SpeedProgression.computeHighwaySpeedMultiplier(clamped, lap, rawProgress)
-            val dropBoost = 1f + effects.dropIntensity * 0.24f
+            val dropBoost = if (isPracticeMode) 1f else 1f + effects.dropIntensity * 0.24f
             playbackRate = baseMult * dropBoost
             currentSpeed = track.baseSpeed * playbackRate
             if (phase == GamePhase.READY) {
@@ -592,15 +717,11 @@ class GameEngine(
                 }
             }
         } else {
-            val target = SpeedProgression.computeSynthSpeed(
-                baseSpeed = track.baseSpeed,
-                maxSpeed = track.maxSpeed,
-                speedStepPerLap = track.speedStepPerLap,
-                startMultiplier = clamped,
-                lap = lap,
+            currentSpeed = computeTargetSynthSpeed(
+                targetTrack = track,
+                lapValue = lap,
                 lapProgress = if (!isEndlessMode) melodyProgress else 0f,
             )
-            currentSpeed = target
         }
         speedBannerText = "ПОЛОТНО ×${format2f(clamped)}"
         effects.speedBannerAlpha = 1f
@@ -707,10 +828,14 @@ class GameEngine(
                 random = random,
                 isDropRush = isDropRush,
                 scoreScale = effectiveLaunchConfig.modifierScoreScale,
+                allowCompletionBonus = false,
             )
             HoldTracker.resetAllPointers(tiles)
+            holdBackupPointers.clear()
+            autoPlayPointerMap.clear()
             stopAllSustainedVoices()
             audioPlayer?.pause()
+            resumeCountdownSec = 0f
             phase = GamePhase.PAUSED
         }
     }
@@ -718,6 +843,7 @@ class GameEngine(
     fun resume() {
         if (isDisposed) return
         if (phase == GamePhase.PAUSED) {
+            resumeCountdownSec = 0f
             if (track.isCustomAudio && audioStarted && loopTransitionRemainingSec <= 0f) {
                 audioPlayer?.resume()
             }
@@ -725,9 +851,26 @@ class GameEngine(
         }
     }
 
+    fun resumeWithCountdown(durationSec: Float = 1.8f) {
+        if (isDisposed) return
+        if (phase != GamePhase.PAUSED) return
+        if (!durationSec.isFinite() || durationSec <= 0f) {
+            resume()
+            return
+        }
+        resumeCountdownDurationSec = durationSec
+        resumeCountdownSec = durationSec
+        phase = GamePhase.PLAYING
+    }
+
+    fun setAudioMuted(muted: Boolean) {
+        audioPlayer?.setMuted(muted)
+    }
+
     fun dispose() {
         if (isDisposed) return
         isDisposed = true
+        autoPlayPointerMap.clear()
         stopAllSustainedVoices()
         audioPlayer?.setErrorListener(null)
         audioPlayer?.release()
@@ -737,7 +880,12 @@ class GameEngine(
         if (isDisposed) return
         val dt = dtSeconds.coerceIn(0f, 0.05f)
 
-        effects.update(dt = dt, isFever = isFever, isPlaying = phase == GamePhase.PLAYING)
+        effects.update(
+            dt = dt,
+            isFever = isFever,
+            isPlaying = phase == GamePhase.PLAYING && resumeCountdownSec <= 0f,
+            isGameOver = phase == GamePhase.GAME_OVER,
+        )
         if (effects.speedBannerAlpha <= 0f && speedBannerText != null) {
             speedBannerText = null
         }
@@ -749,6 +897,16 @@ class GameEngine(
             return
         }
 
+        if (resumeCountdownSec > 0f) {
+            resumeCountdownSec = (resumeCountdownSec - dt).coerceAtLeast(0f)
+            if (resumeCountdownSec <= 0f && track.isCustomAudio && audioStarted && loopTransitionRemainingSec <= 0f) {
+                audioPlayer?.resume()
+            }
+            effects.updateAudioReactivity(0f, 0f, 0f, 0f, dt, isPlaying = false)
+            frameTick++
+            return
+        }
+
         if (loopTransitionRemainingSec > 0f) {
             effects.buildupIntensity = (effects.buildupIntensity - dt * 8f).coerceAtLeast(0f)
             updateTransitionPause(dt)
@@ -756,10 +914,18 @@ class GameEngine(
             return
         }
 
+        if (isAutoPlay) {
+            syncAutoPlayHolds()
+        }
+
         if (track.isCustomAudio) {
             updateAudioSyncedFrame(dt)
         } else {
             updateSynthFrame(dt)
+        }
+
+        if (isAutoPlay && phase == GamePhase.PLAYING && loopTransitionRemainingSec <= 0f) {
+            runAutoPlay()
         }
 
         frameTick++
@@ -876,12 +1042,19 @@ class GameEngine(
 
     private fun updateAudioSyncedFrame(dt: Float) {
         if (!audioStarted) {
-            // Lead-in advances strictly at 1.0x song time, decoupled from Highway Speed
-            audioClockSec += dt
-            if (audioClockSec >= 0f) {
+            val startSec = if (isPracticeMode) practiceStartSec(track) else 0f
+            // Lead-in scales with practice tempo so tile velocity stays continuous at playback start.
+            audioClockSec += dt * practiceTempoMultiplier
+            if (audioClockSec >= startSec) {
                 audioStarted = true
-                audioClockSec = maxOf(0f, audioClockSec)
-                if (pendingStandbyActivation) {
+                audioClockSec = maxOf(startSec, audioClockSec)
+                if (isPracticeMode) {
+                    audioPlayer?.setPlaybackSpeed(practiceTempoMultiplier)
+                    audioPlayer?.start(practiceTempoMultiplier)
+                    if (startSec > 0f) {
+                        audioPlayer?.seekTo(startSec)
+                    }
+                } else if (pendingStandbyActivation) {
                     pendingStandbyActivation = false
                     audioPlayer?.activateStandbyAndStart(1.0f)
                 } else {
@@ -891,23 +1064,26 @@ class GameEngine(
         } else {
             val polled = audioPlayer?.pollSmoothTimeSec(dt)
             val candidateClock = if (audioPlayer?.hasCompleted == true) {
-                maxOf(polled ?: audioClockSec, audioClockSec + dt)
+                maxOf(polled ?: audioClockSec, audioClockSec + dt * practiceTempoMultiplier)
             } else {
-                polled ?: (audioClockSec + dt)
+                polled ?: (audioClockSec + dt * practiceTempoMultiplier)
             }
-            // Ironclad monotonic guard: CurrentSongTime can NEVER step backward
+            // Ironclad monotonic guard: CurrentSongTime can NEVER step backward within a loop
             audioClockSec = maxOf(audioClockSec, candidateClock)
         }
 
         // Apply Bluetooth latency offset: positive offset delays visual tiles to match delayed audio
         val effectiveClockSec = currentEffectiveAudioClockSec()
 
-        val rawProgress = if (track.durationSec > 0f) {
-            (effectiveClockSec / track.durationSec).coerceIn(0f, 1f)
+        val effectiveDurationSec = if (track.durationSec > 0f) track.durationSec else effectiveAudioDurationSec(track)
+        val rawProgress = if (effectiveDurationSec > 0f) {
+            (effectiveClockSec / effectiveDurationSec).coerceIn(0f, 1f)
         } else {
             0f
         }
-        if (!track.isEndless && lap == 1 && track.durationSec > 0f) {
+        if (isPracticeMode) {
+            melodyProgress = rawProgress.coerceIn(practiceStartFrac, practiceEndFrac)
+        } else if (!track.isEndless && lap == 1 && track.durationSec > 0f) {
             melodyProgress = rawProgress
         }
 
@@ -972,12 +1148,12 @@ class GameEngine(
             lap = lap,
             lapProgress = rawProgress,
         )
-        val dropBoost = 1f + effects.dropIntensity * 0.24f
+        val dropBoost = if (isPracticeMode) 1f else 1f + effects.dropIntensity * 0.24f
         playbackRate = targetHighwayMult * dropBoost
         currentSpeed = track.baseSpeed * playbackRate
 
         // Single-shot asynchronous standby pre-preparation near track end (>= 80% or <= 5s left)
-        if (!standbyRequested && audioStarted && track.durationSec > 0f &&
+        if (!isPracticeMode && !standbyRequested && audioStarted && track.durationSec > 0f &&
             (rawProgress >= 0.80f || (track.durationSec - effectiveClockSec) <= 5.0f)
         ) {
             requestStandbyIfNeeded()
@@ -988,6 +1164,9 @@ class GameEngine(
             highwaySpeed = currentSpeed,
             tiles = tiles,
         ) { nextTileId++ }
+        if (isPracticeMode) {
+            pruneAudioTilesOutsidePracticeWindow()
+        }
 
         // Dynamic Y interpolation:
         // Y = HIT_ZONE_Y - (NoteTime - CurrentSongTime) * HighwaySpeed
@@ -1022,7 +1201,7 @@ class GameEngine(
                     val computedProgress = ((effectiveClockSec - tile.beatTimeSec) / dur).coerceIn(0f, 1f)
                     val visualProgress = ((tile.bottomY - HIT_ZONE_Y) / tile.height.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
                     val targetProgress = maxOf(computedProgress, visualProgress)
-                    HoldTracker.updateHoldingTile(
+                    val finished = HoldTracker.updateHoldingTile(
                         tile = tile,
                         targetProgress = targetProgress,
                         dt = dt,
@@ -1034,6 +1213,7 @@ class GameEngine(
                         isDropRush = isDropRush,
                         scoreScale = effectiveLaunchConfig.modifierScoreScale,
                     )
+                    if (finished) holdBackupPointers.remove(tile.id)
                 }
                 TileState.HIT -> {
                     tile.hitAnim = (tile.hitAnim + dt * 5.2f).coerceAtMost(1f)
@@ -1045,9 +1225,10 @@ class GameEngine(
                             consumeShieldSave(tile.lane, labelY = 0.82f)
                         } else {
                             tile.state = TileState.MISSED
-                            if (chillMode) {
+                            if (isNoFailMode) {
                                 scoreKeeper.registerChillMiss()
                                 effects.flashLane(tile.lane, alpha = 0.55f, isError = true)
+                                effects.showJudgment(HitJudgment.MISS, offsetMs = null)
                                 effects.spawnFloatingLabel(tile.lane, y = 0.84f, text = "МИМО")
                                 onHapticCue?.invoke(HapticCue.ERROR)
                             } else {
@@ -1069,6 +1250,16 @@ class GameEngine(
             return
         }
 
+        if (isPracticeMode) {
+            val endSec = practiceEndSec(track)
+            val reachedPracticeEnd = audioStarted &&
+                ((audioPlayer?.hasCompleted == true) || effectiveClockSec >= endSec)
+            if (reachedPracticeEnd) {
+                restartPracticeAudioLoop()
+            }
+            return
+        }
+
         val songEnded = audioStarted &&
             ((audioPlayer?.hasCompleted == true) ||
                 (track.durationSec > 0f && audioClockSec >= track.durationSec + 0.25f))
@@ -1082,7 +1273,9 @@ class GameEngine(
         }
 
         if (songEnded && !hasRemainingActive) {
-            playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
+            if (isEligibleForRecords) {
+                playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
+            }
 
             if (isPlaylistMode) {
                 stageNextPlaylistTrackAndBanner()
@@ -1115,6 +1308,7 @@ class GameEngine(
                 random = random,
                 isDropRush = isDropRush,
                 scoreScale = effectiveLaunchConfig.modifierScoreScale,
+                allowCompletionBonus = false,
             )
             isDropRush = false
             isDropBuildup = false
@@ -1122,6 +1316,8 @@ class GameEngine(
             wasInDrop = false
             wasInDropRush = false
             HoldTracker.resetAllPointers(tiles)
+            holdBackupPointers.clear()
+            autoPlayPointerMap.clear()
             stopAllSustainedVoices()
             audioPlayer?.pause()
             tiles.removeAll { it.state == TileState.HIT && it.hitAnim >= 1f }
@@ -1241,7 +1437,8 @@ class GameEngine(
             isPlaying = true,
         )
 
-        val dy = currentSpeed * (1f + effects.dropIntensity * 0.20f) * dt
+        val dropSpeedBoost = if (isPracticeMode) 1f else (1f + effects.dropIntensity * 0.20f)
+        val dy = currentSpeed * dropSpeedBoost * dt
         val tileIter = tiles.iterator()
         var missed = false
         var deferredPrimaryAdvance = 0
@@ -1255,7 +1452,7 @@ class GameEngine(
                     val progressDelta = dy / tile.height.coerceAtLeast(0.01f)
                     val visualProgress = ((tile.bottomY - HIT_ZONE_Y) / tile.height.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
                     val targetProgress = maxOf(tile.holdProgress + progressDelta, visualProgress).coerceAtMost(1f)
-                    HoldTracker.updateHoldingTile(
+                    val finished = HoldTracker.updateHoldingTile(
                         tile = tile,
                         targetProgress = targetProgress,
                         dt = dt,
@@ -1267,6 +1464,7 @@ class GameEngine(
                         isDropRush = isDropRush,
                         scoreScale = effectiveLaunchConfig.modifierScoreScale,
                     )
+                    if (finished) holdBackupPointers.remove(tile.id)
                 }
                 TileState.HIT -> {
                     tile.hitAnim = (tile.hitAnim + dt * 5.2f).coerceAtMost(1f)
@@ -1281,12 +1479,13 @@ class GameEngine(
                             consumeShieldSave(tile.lane, labelY = 0.82f)
                         } else {
                             tile.state = TileState.MISSED
-                            if (chillMode) {
+                            if (isNoFailMode) {
                                 scoreKeeper.registerChillMiss()
                                 if (tile.countsTowardProgress) {
                                     deferredPrimaryAdvance++
                                 }
                                 effects.flashLane(tile.lane, alpha = 0.55f, isError = true)
+                                effects.showJudgment(HitJudgment.MISS, offsetMs = null)
                                 effects.spawnFloatingLabel(tile.lane, y = 0.84f, text = "МИМО")
                                 onHapticCue?.invoke(HapticCue.ERROR)
                             } else {
@@ -1320,7 +1519,7 @@ class GameEngine(
     fun onPointerDown(pointerId: Long, normalizedX: Float, normalizedY: Float) {
         if (isDisposed) return
         if (phase != GamePhase.READY && phase != GamePhase.PLAYING) return
-        if (phase == GamePhase.PLAYING && loopTransitionRemainingSec > 0f) return
+        if (phase == GamePhase.PLAYING && (loopTransitionRemainingSec > 0f || resumeCountdownSec > 0f)) return
 
         val lane = (normalizedX * LANE_COUNT).toInt().coerceIn(0, LANE_COUNT - 1)
         val sniperActive = hasSniperModifier && phase == GamePhase.PLAYING
@@ -1356,20 +1555,23 @@ class GameEngine(
             effects.flashLane(lane, alpha = 0.85f, isError = false)
 
             val tileCenterY = (candidate.topY + candidate.bottomY) * 0.5f
-            val perfectThreshold = if (sniperActive) 0.085f else 0.14f
-            val isPerfect = if (candidate.isStartTile) {
-                true
-            } else {
-                abs(tileCenterY - HIT_ZONE_Y) < perfectThreshold
-            }
             val hitOffsetMs: Float? = if (candidate.isStartTile) {
                 null
-            } else if (activeAudioClock != null && candidate.beatTimeSec > 0f) {
-                ((activeAudioClock - candidate.beatTimeSec) * 1000f).coerceIn(-150f, 150f)
+            } else if (activeAudioClock != null && candidate.beatTimeSec >= 0f) {
+                ((activeAudioClock - candidate.beatTimeSec) * 1000f).coerceIn(-165f, 165f)
             } else {
                 val safeSpeed = currentSpeed.coerceAtLeast(0.25f)
-                (((tileCenterY - HIT_ZONE_Y) / safeSpeed) * 1000f).coerceIn(-150f, 150f)
+                (((candidate.bottomY - HIT_ZONE_Y) / safeSpeed) * 1000f).coerceIn(-165f, 165f)
             }
+            val synthCenterFallback = !track.isCustomAudio && !candidate.isLong &&
+                abs(tileCenterY - HIT_ZONE_Y) < (if (sniperActive) 0.065f else 0.105f)
+            val judgment = ScoreKeeper.classifyHit(
+                hitOffsetMs = hitOffsetMs,
+                sniperActive = sniperActive,
+                isStartTile = candidate.isStartTile,
+                synthCenterFallback = synthCenterFallback,
+            )
+            val isPerfect = judgment == HitJudgment.PERFECT
 
             val earned = scoreKeeper.registerTapHit(
                 isPerfect = isPerfect,
@@ -1378,7 +1580,14 @@ class GameEngine(
                 hitOffsetMs = hitOffsetMs,
                 isDropRush = isDropRush && !candidate.isStartTile,
                 scoreScale = effectiveLaunchConfig.modifierScoreScale,
+                judgment = judgment,
             )
+            if (!candidate.isStartTile) {
+                effects.showJudgment(
+                    judgment = judgment,
+                    offsetMs = if (synthCenterFallback) null else hitOffsetMs,
+                )
+            }
 
             val hitMilestone = combo > 0 && combo % 50 == 0
             if (isFever) {
@@ -1396,9 +1605,11 @@ class GameEngine(
                 synth.playMilestoneChime()
             }
 
+            val loopCountBeforeProgress = practiceLoopCount
             if (!track.isCustomAudio && candidate.countsTowardProgress) {
                 updateSynthProgressAndPacing()
             }
+            val practiceLoopWrapped = isPracticeMode && practiceLoopCount != loopCountBeforeProgress
 
             onHapticTick?.invoke(isPerfect || candidate.isLong || candidate.isChord || candidate.isGold)
             if (!scoreKeeper.lastTapEnteredFever && !hitMilestone) {
@@ -1443,7 +1654,12 @@ class GameEngine(
                 isGold = goldEffect,
             )
 
-            if (candidate.isLong) {
+            if (practiceLoopWrapped) {
+                candidate.state = TileState.HIT
+                if (!track.isCustomAudio) {
+                    synth.playNote(candidate.midiNote, velocity = if (isPerfect) 1.05 else 0.9)
+                }
+            } else if (candidate.isLong) {
                 candidate.state = TileState.HOLDING
                 candidate.holdingPointerId = pointerId
                 candidate.holdingPointerX = normalizedX
@@ -1451,14 +1667,32 @@ class GameEngine(
                 candidate.holdProgress = ((candidate.bottomY - hitY) / candidate.height).coerceIn(0.08f, 0.45f)
                 if (!track.isCustomAudio) {
                     candidate.voiceId = synth.startSustainedNote(candidate.midiNote)
+                } else if (!candidate.isStartTile && hitSoundsEnabled) {
+                    synth.playHitTick(accent = isPerfect || candidate.isGold)
                 }
             } else {
                 candidate.state = TileState.HIT
                 if (!track.isCustomAudio) {
                     synth.playNote(candidate.midiNote, velocity = if (isPerfect) 1.05 else 0.9)
+                } else if (!candidate.isStartTile && hitSoundsEnabled) {
+                    synth.playHitTick(accent = isPerfect || candidate.isChord || candidate.isGold)
                 }
             }
         } else if (phase == GamePhase.PLAYING) {
+            val holdingHandoff = findHoldingTileAt(
+                lane = lane,
+                normalizedX = normalizedX,
+                normalizedY = normalizedY,
+                topPadding = topPadding,
+                bottomGrace = bottomGrace,
+            )
+            if (holdingHandoff != null) {
+                if (holdingHandoff.holdingPointerId != pointerId) {
+                    val backups = holdBackupPointers.getOrPut(holdingHandoff.id) { LinkedHashMap() }
+                    backups[pointerId] = normalizedX.coerceIn(0f, 1f)
+                }
+                return
+            }
             val alreadyHit = HitResolver.hasAlreadyHitAt(
                 tiles = tiles,
                 lane = lane,
@@ -1475,8 +1709,9 @@ class GameEngine(
                     effects.flashLane(lane, alpha = 1f, isError = true)
                     effects.showWrongTapMarker(lane, normalizedY, BASE_TILE_HEIGHT)
                     effects.spawnRipple(lane = lane, centerY = normalizedY, isError = true)
-                    if (chillMode) {
+                    if (isNoFailMode) {
                         scoreKeeper.registerChillMiss()
+                        effects.showJudgment(HitJudgment.MISS, offsetMs = null)
                         effects.spawnFloatingLabel(
                             lane = lane,
                             y = normalizedY.coerceIn(0.15f, 0.85f),
@@ -1492,12 +1727,41 @@ class GameEngine(
         }
     }
 
-    fun onPointerMove(pointerId: Long, normalizedX: Float, @Suppress("UNUSED_PARAMETER") normalizedY: Float) {
-        if (isDisposed || phase != GamePhase.PLAYING) return
+    private fun findHoldingTileAt(
+        lane: Int,
+        normalizedX: Float,
+        normalizedY: Float,
+        topPadding: Float,
+        bottomGrace: Float,
+    ): Tile? {
         for (i in tiles.indices) {
             val tile = tiles[i]
-            if (tile.state == TileState.HOLDING && tile.holdingPointerId == pointerId) {
-                tile.holdingPointerX = normalizedX.coerceIn(0f, 1f)
+            if (tile.state != TileState.HOLDING) continue
+            if (normalizedY < tile.topY - topPadding || normalizedY > tile.bottomY + bottomGrace) continue
+            val matchesLane = if (tile.hasSlant) {
+                abs(tile.laneFAtY(normalizedY) - lane) <= 0.5f ||
+                    abs(normalizedX - tile.centerXAtY(normalizedY)) <= SLANT_HIT_HALF_WIDTH
+            } else {
+                tile.lane == lane
+            }
+            if (matchesLane) return tile
+        }
+        return null
+    }
+
+    fun onPointerMove(pointerId: Long, normalizedX: Float, @Suppress("UNUSED_PARAMETER") normalizedY: Float) {
+        if (isDisposed || phase != GamePhase.PLAYING || resumeCountdownSec > 0f) return
+        val clampedX = normalizedX.coerceIn(0f, 1f)
+        for (i in tiles.indices) {
+            val tile = tiles[i]
+            if (tile.state != TileState.HOLDING) continue
+            if (tile.holdingPointerId == pointerId) {
+                tile.holdingPointerX = clampedX
+                return
+            }
+            val backups = holdBackupPointers[tile.id]
+            if (backups != null && backups.containsKey(pointerId)) {
+                backups[pointerId] = clampedX
                 return
             }
         }
@@ -1507,7 +1771,24 @@ class GameEngine(
         if (isDisposed) return
         for (i in tiles.indices) {
             val tile = tiles[i]
-            if (tile.state == TileState.HOLDING && tile.holdingPointerId == pointerId) {
+            if (tile.state != TileState.HOLDING) continue
+            val backups = holdBackupPointers[tile.id]
+            if (tile.holdingPointerId == pointerId) {
+                if (backups != null && backups.isNotEmpty()) {
+                    var nextPtrId = -1L
+                    var nextPtrX = -1f
+                    for ((k, v) in backups) {
+                        nextPtrId = k
+                        nextPtrX = v
+                    }
+                    backups.remove(nextPtrId)
+                    if (backups.isEmpty()) holdBackupPointers.remove(tile.id)
+                    tile.holdingPointerId = nextPtrId
+                    tile.holdingPointerX = nextPtrX
+                    tile.offTrackSec = 0f
+                    return
+                }
+                holdBackupPointers.remove(tile.id)
                 HoldTracker.finishHoldTile(
                     tile = tile,
                     fullBonus = tile.holdProgress >= 0.78f,
@@ -1517,7 +1798,11 @@ class GameEngine(
                     random = random,
                     isDropRush = isDropRush,
                     scoreScale = effectiveLaunchConfig.modifierScoreScale,
+                    showEarlyReleaseHint = tile.holdProgress < 0.72f,
                 )
+                return
+            } else if (backups != null && backups.remove(pointerId) != null) {
+                if (backups.isEmpty()) holdBackupPointers.remove(tile.id)
                 return
             }
         }
@@ -1525,12 +1810,29 @@ class GameEngine(
 
     private fun updateSynthProgressAndPacing() {
         val primaryHits = scoreKeeper.primaryHitCount + chillMissedPrimaryCount
+        if (isPracticeMode) {
+            val segmentTotal = (practiceEndNoteIdx - practiceStartNoteIdx).coerceAtLeast(1)
+            val segmentHits = (primaryHits - practiceSynthBaseHits).coerceAtLeast(0)
+            val segFrac = (segmentHits.toFloat() / segmentTotal).coerceIn(0f, 1f)
+            melodyProgress = (practiceStartFrac + segFrac * (practiceEndFrac - practiceStartFrac))
+                .coerceIn(practiceStartFrac, practiceEndFrac)
+            if (segmentHits >= segmentTotal) {
+                restartPracticeSynthLoop()
+            } else {
+                currentSpeed = computeTargetSynthSpeed(
+                    targetTrack = track,
+                    lapValue = 1,
+                    lapProgress = melodyProgress,
+                )
+            }
+            return
+        }
         if (track.isEndless) {
             val lapProgress = (primaryHits % ENDLESS_NOTES_PER_LAP).toFloat() / ENDLESS_NOTES_PER_LAP
             melodyProgress = lapProgress
             if (primaryHits > 0 && primaryHits % ENDLESS_NOTES_PER_LAP == 0) {
                 advanceSynthLap(banner = null)
-                if (lap >= 2) {
+                if (lap >= 2 && isEligibleForRecords) {
                     playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
                 }
             } else {
@@ -1553,7 +1855,9 @@ class GameEngine(
         if (!isEndlessMode) {
             melodyProgress = (primaryHits.toFloat() / totalNotes).coerceIn(0f, 1f)
             if (primaryHits >= totalNotes) {
-                playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
+                if (isEligibleForRecords) {
+                    playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
+                }
                 if (isPlaylistMode) {
                     stageNextPlaylistTrackAndBanner()
                 } else {
@@ -1578,7 +1882,9 @@ class GameEngine(
                 melodyProgress = (primaryHits.toFloat() / totalNotes).coerceIn(0f, 1f)
             }
             if (primaryHits > 0 && primaryHits % totalNotes == 0) {
-                playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
+                if (isEligibleForRecords) {
+                    playlistController.notifyTrackCompletedOnce(track.id, onTrackCompleted)
+                }
                 advanceSynthLap(banner = null)
             } else {
                 val nextSpeed = SpeedProgression.computeSynthSpeed(
@@ -1596,6 +1902,8 @@ class GameEngine(
         }
     }
 
+    private var finishForkReportedScore: Int? = null
+
     private fun completeSingleTrackAtFinishFork() {
         if (phase == GamePhase.GAME_OVER) return
         HoldTracker.finishAllHoldingTiles(
@@ -1608,6 +1916,7 @@ class GameEngine(
             scoreScale = effectiveLaunchConfig.modifierScoreScale,
         )
         HoldTracker.resetAllPointers(tiles)
+        holdBackupPointers.clear()
         stopAllSustainedVoices()
         audioPlayer?.pause()
         melodyProgress = 1f
@@ -1620,7 +1929,8 @@ class GameEngine(
         onHapticTick?.invoke(true)
 
         achievedRank = scoreKeeper.computeRank(finishedMelody = true)
-        isNewRecord = onGameFinished?.invoke(score, maxCombo, achievedRank) ?: false
+        finishForkReportedScore = score
+        isNewRecord = if (!isEligibleForRecords) false else (onGameFinished?.invoke(score, maxCombo, achievedRank) ?: false)
     }
 
     /**
@@ -1659,6 +1969,7 @@ class GameEngine(
     private fun completePlaylistSuccessfully() {
         if (phase == GamePhase.GAME_OVER) return
         HoldTracker.resetAllPointers(tiles)
+        holdBackupPointers.clear()
         stopAllSustainedVoices()
         audioPlayer?.pause()
         playlistController.markCompleted()
@@ -1671,26 +1982,257 @@ class GameEngine(
         onHapticTick?.invoke(true)
 
         achievedRank = scoreKeeper.computeRank(finishedMelody = true)
-        isNewRecord = onGameFinished?.invoke(score, maxCombo, achievedRank) ?: false
+        isNewRecord = if (!isEligibleForRecords) false else (onGameFinished?.invoke(score, maxCombo, achievedRank) ?: false)
     }
 
     private fun triggerGameOver(reason: GameOverReason) {
         if (phase == GamePhase.GAME_OVER) return
         HoldTracker.resetAllPointers(tiles)
+        holdBackupPointers.clear()
         stopAllSustainedVoices()
         audioPlayer?.pause()
         scoreKeeper.recordFatalMiss()
         canContinueEndless = false
         phase = GamePhase.GAME_OVER
         gameOverReason = reason
-        effects.screenShake = 1f
+        effects.screenShake = if (reduceMotion) 0f else 1f
         synth.playErrorSound()
         onHapticCue?.invoke(HapticCue.ERROR)
         onHapticTick?.invoke(true)
 
         val finishedMelody = (!track.isEndless && (isEndlessMode || canContinueEndless)) || isPlaylistCompleted
         achievedRank = scoreKeeper.computeRank(finishedMelody = finishedMelody)
-        isNewRecord = onGameFinished?.invoke(score, maxCombo, achievedRank) ?: false
+        val forkScore = finishForkReportedScore
+        if (isEligibleForRecords && (forkScore == null || score > forkScore)) {
+            isNewRecord = onGameFinished?.invoke(score, maxCombo, achievedRank) ?: false
+        }
+        finishForkReportedScore = null
+    }
+
+    private fun computeTargetSynthSpeed(
+        targetTrack: Track,
+        lapValue: Int,
+        lapProgress: Float,
+    ): Float = SpeedProgression.computeSynthSpeed(
+        baseSpeed = targetTrack.baseSpeed,
+        maxSpeed = targetTrack.maxSpeed,
+        speedStepPerLap = targetTrack.speedStepPerLap,
+        startMultiplier = userHighwaySpeedMultiplier,
+        lap = lapValue,
+        lapProgress = lapProgress,
+    ) * practiceTempoMultiplier
+
+    private fun effectiveAudioDurationSec(targetTrack: Track): Float {
+        if (targetTrack.durationSec > 0f) return targetTrack.durationSec
+        val lastNoteEnd = targetTrack.timedNotes.maxOfOrNull { it.timeSec + it.durationSec } ?: 0f
+        return (lastNoteEnd + 0.25f).coerceAtLeast(0.5f)
+    }
+
+    private fun practiceStartSec(targetTrack: Track): Float =
+        (effectiveAudioDurationSec(targetTrack) * practiceStartFrac).coerceAtLeast(0f)
+
+    private fun practiceEndSec(targetTrack: Track): Float {
+        val start = practiceStartSec(targetTrack)
+        val rawEnd = effectiveAudioDurationSec(targetTrack) * practiceEndFrac
+        return maxOf(rawEnd, start + 0.05f)
+    }
+
+    private fun pruneAudioTilesOutsidePracticeWindow() {
+        val startSec = practiceStartSec(track)
+        val endSec = practiceEndSec(track)
+        tiles.removeAll { tile ->
+            !tile.isStartTile && (tile.beatTimeSec < startSec - 0.001f || tile.beatTimeSec > endSec + 0.001f)
+        }
+    }
+
+    private fun skipSynthPrimaryEvents(count: Int) {
+        if (count <= 0) return
+        val scratch = ArrayList<Tile>(4)
+        var skipped = 0
+        var iterations = 0
+        val maxIterations = count * 4 + 16
+        while (skipped < count && iterations < maxIterations) {
+            scratch.clear()
+            synthFeeder.spawnUpTo(
+                horizon = 0f,
+                tiles = scratch,
+                startBottomY = 0.05f,
+            ) { nextTileId++ }
+            if (scratch.isEmpty()) break
+            for (i in scratch.indices) {
+                if (scratch[i].countsTowardProgress) skipped++
+            }
+            iterations++
+        }
+    }
+
+    private fun restartPracticeAudioLoop() {
+        val pc = practiceConfig ?: return
+        val startSec = practiceStartSec(track)
+        HoldTracker.finishAllHoldingTiles(
+            tiles = tiles,
+            synth = synth,
+            scoreKeeper = scoreKeeper,
+            effects = effects,
+            random = random,
+            isDropRush = isDropRush,
+            scoreScale = effectiveLaunchConfig.modifierScoreScale,
+            allowCompletionBonus = pc.autoPlay,
+        )
+        HoldTracker.resetAllPointers(tiles)
+        holdBackupPointers.clear()
+        autoPlayPointerMap.clear()
+        stopAllSustainedVoices()
+        tiles.clear()
+
+        practiceLoopCount++
+        wasInDrop = false
+        wasInBuildup = false
+        wasInDropRush = false
+        isDropRush = false
+        isDropBuildup = false
+        melodyProgress = pc.startFrac
+        speedBannerText = "ПЕТЛЯ A–B · #$practiceLoopCount"
+        effects.speedBannerAlpha = 1f
+        synth.playMilestoneChime()
+
+        audioPlayer?.pause()
+        audioPlayer?.seekTo(startSec)
+        audioFeeder.mirrorLanes = hasMirrorModifier
+        audioFeeder.reset()
+        audioStarted = false
+        standbyRequested = false
+        pendingStandbyActivation = false
+
+        val firstNoteInWindow = track.timedNotes
+            .firstOrNull { it.timeSec >= startSec - 0.001f }?.timeSec ?: startSec
+        audioClockSec = startSec + audioFeeder.computeAudioLeadInSec(
+            audioOffsetMs = audioOffsetMs,
+            firstBeatTimeSec = (firstNoteInWindow - startSec).coerceAtLeast(0f),
+            highwaySpeed = currentSpeed,
+        )
+        audioFeeder.spawnForClock(
+            effectiveClockSec = currentEffectiveAudioClockSec(),
+            highwaySpeed = currentSpeed,
+            tiles = tiles,
+        ) { nextTileId++ }
+        pruneAudioTilesOutsidePracticeWindow()
+    }
+
+    private fun restartPracticeSynthLoop() {
+        val pc = practiceConfig ?: return
+        HoldTracker.finishAllHoldingTiles(
+            tiles = tiles,
+            synth = synth,
+            scoreKeeper = scoreKeeper,
+            effects = effects,
+            random = random,
+            isDropRush = isDropRush,
+            scoreScale = effectiveLaunchConfig.modifierScoreScale,
+            allowCompletionBonus = pc.autoPlay,
+        )
+        HoldTracker.resetAllPointers(tiles)
+        holdBackupPointers.clear()
+        autoPlayPointerMap.clear()
+        stopAllSustainedVoices()
+        tiles.clear()
+
+        practiceLoopCount++
+        practiceSynthBaseHits = scoreKeeper.primaryHitCount + chillMissedPrimaryCount
+        wasInDrop = false
+        wasInBuildup = false
+        wasInDropRush = false
+        isDropRush = false
+        isDropBuildup = false
+        melodyProgress = pc.startFrac
+        currentSpeed = computeTargetSynthSpeed(
+            targetTrack = track,
+            lapValue = 1,
+            lapProgress = pc.startFrac,
+        )
+        speedBannerText = "ПЕТЛЯ A–B · #$practiceLoopCount"
+        effects.speedBannerAlpha = 1f
+        synth.playMilestoneChime()
+
+        synthFeeder.mirrorLanes = hasMirrorModifier
+        synthFeeder.reset()
+        skipSynthPrimaryEvents(practiceStartNoteIdx)
+        synthFeeder.spawnUpTo(
+            horizon = -1.2f,
+            tiles = tiles,
+            startBottomY = 0.05f,
+        ) { nextTileId++ }
+    }
+
+    private fun syncAutoPlayHolds() {
+        if (autoPlayPointerMap.isEmpty()) return
+        for (i in tiles.indices) {
+            val tile = tiles[i]
+            if (tile.state != TileState.HOLDING) continue
+            val ptrId = autoPlayPointerMap[tile.id] ?: continue
+            if (tile.hasSlant) {
+                onPointerMove(ptrId, tile.centerXAtProgress(tile.holdProgress), HIT_ZONE_Y)
+            }
+        }
+    }
+
+    private fun runAutoPlay() {
+        // 1. Re-sync or complete active holds managed by autoplay
+        val activeHoldIds = HashSet<Long>()
+        val holdsToFinish = ArrayList<Long>()
+        for (i in tiles.indices) {
+            val tile = tiles[i]
+            if (tile.state != TileState.HOLDING) continue
+            val ptrId = autoPlayPointerMap[tile.id] ?: continue
+            activeHoldIds.add(tile.id)
+            if (tile.hasSlant) {
+                onPointerMove(ptrId, tile.centerXAtProgress(tile.holdProgress), HIT_ZONE_Y)
+            }
+            if (tile.holdProgress >= 0.92f || tile.topY >= HIT_ZONE_Y + 0.03f) {
+                holdsToFinish.add(ptrId)
+                activeHoldIds.remove(tile.id)
+            }
+        }
+        if (autoPlayPointerMap.isNotEmpty()) {
+            val iter = autoPlayPointerMap.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key !in activeHoldIds) iter.remove()
+            }
+        }
+        for (i in holdsToFinish.indices) {
+            onPointerUp(holdsToFinish[i])
+        }
+
+        // 2. Snapshot due ACTIVE non-start tiles near HIT_ZONE_Y (safe if a tap wraps a synth A-B loop)
+        val due = ArrayList<Tile>(4)
+        for (i in tiles.indices) {
+            val tile = tiles[i]
+            if (tile.isStartTile || tile.state != TileState.ACTIVE) continue
+            if (tile.bottomY >= HIT_ZONE_Y - 0.008f && tile.topY <= 1.0f) {
+                due.add(tile)
+            }
+        }
+        for (i in due.indices) {
+            if (phase != GamePhase.PLAYING || loopTransitionRemainingSec > 0f) break
+            val tile = due[i]
+            if (tile.state != TileState.ACTIVE) continue
+            val tapY = HIT_ZONE_Y.coerceIn(tile.topY, tile.bottomY)
+            val tapX = if (tile.hasSlant) {
+                tile.centerXAtY(tapY)
+            } else {
+                (tile.lane + 0.5f) / LANE_COUNT
+            }
+            val ptrId = nextAutoPlayPointerId++
+            onPointerDown(ptrId, tapX, tapY)
+            if (tile.isLong && tile.state == TileState.HOLDING) {
+                autoPlayPointerMap[tile.id] = ptrId
+                if (tile.hasSlant) {
+                    onPointerMove(ptrId, tile.centerXAtProgress(tile.holdProgress), HIT_ZONE_Y)
+                }
+            } else if (tile.state == TileState.HOLDING) {
+                onPointerUp(ptrId)
+            }
+        }
     }
 
     private fun stopAllSustainedVoices() {

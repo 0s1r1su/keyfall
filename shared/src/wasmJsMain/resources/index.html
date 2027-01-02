@@ -45,6 +45,8 @@
       touch-action: none;
       padding-top: env(safe-area-inset-top, 0px);
       padding-bottom: env(safe-area-inset-bottom, 0px);
+      padding-left: env(safe-area-inset-left, 0px);
+      padding-right: env(safe-area-inset-right, 0px);
     }
     #splash {
       position: fixed;
@@ -105,6 +107,98 @@
       0%, 100% { transform: scaleY(0.86); opacity: 0.85; }
       50% { transform: scaleY(1.0); opacity: 1; }
     }
+    #updateBanner {
+      position: fixed;
+      left: 50%;
+      bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+      transform: translate(-50%, 16px);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 14px 10px 16px;
+      border-radius: 999px;
+      background: rgba(20, 20, 28, 0.94);
+      border: 1px solid rgba(51, 102, 255, 0.55);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      color: #FAF8F4;
+      font-size: 13px;
+      font-weight: 500;
+      z-index: 10000;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease, visibility 0.2s ease;
+      white-space: nowrap;
+    }
+    #updateBanner.visible {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+      transform: translate(-50%, 0);
+    }
+    .kf-upd-dot {
+      color: rgba(250, 248, 244, 0.45);
+    }
+    #updateBannerBtn {
+      appearance: none;
+      border: 0;
+      border-radius: 999px;
+      padding: 6px 12px;
+      background: #3366FF;
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    #updateBannerBtn:hover:not(:disabled) {
+      background: #4A78FF;
+    }
+    #updateBannerBtn:disabled {
+      opacity: 0.65;
+      cursor: wait;
+    }
+    #dropOverlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: rgba(14, 16, 26, 0.72);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      z-index: 9998;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.16s ease, visibility 0.16s ease;
+    }
+    #dropOverlay.visible {
+      opacity: 1;
+      visibility: visible;
+    }
+    .kf-drop-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 28px 34px;
+      border-radius: 20px;
+      background: rgba(24, 26, 38, 0.92);
+      border: 2px dashed #3366FF;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+      text-align: center;
+      max-width: 360px;
+    }
+    .kf-drop-title {
+      font-size: 16px;
+      font-weight: 700;
+      color: #FAF8F4;
+    }
+    .kf-drop-sub {
+      font-size: 12px;
+      color: rgba(250, 248, 244, 0.62);
+    }
   </style>
 </head>
 <body>
@@ -118,15 +212,24 @@
     <div class="kf-title">KEYFALL</div>
     <div class="kf-sub">Загрузка игрового движка…</div>
   </div>
+  <div id="dropOverlay" aria-hidden="true">
+    <div class="kf-drop-card">
+      <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#6B93FF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+        <polyline points="17 8 12 3 7 8"></polyline>
+        <line x1="12" y1="3" x2="12" y2="15"></line>
+      </svg>
+      <div class="kf-drop-title">Отпустите аудио или .osz чарт</div>
+      <div class="kf-drop-sub">MP3, FLAC, WAV, OGG, M4A, .osz, .zip</div>
+    </div>
+  </div>
+  <div id="updateBanner" role="status" aria-live="polite">
+    <span>Доступно обновление</span>
+    <span class="kf-upd-dot" aria-hidden="true">·</span>
+    <button id="updateBannerBtn" type="button">Обновить</button>
+  </div>
   <main id="appContainer"></main>
   <script src="./keyfall-host.js"></script>
   <script type="module" src="./keyfall-pwa.js"></script>
-  <script>
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
-      });
-    }
-  </script>
 </body>
 </html>

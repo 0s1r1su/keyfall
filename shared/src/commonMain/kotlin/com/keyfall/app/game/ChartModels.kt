@@ -37,6 +37,42 @@ data class NormalizedDropZone(
 )
 
 /**
+ * Practice mode configuration supporting A-B segment looping, pitch-preserving audio tempo,
+ * and automatic note/hold playback.
+ */
+@Immutable
+data class PracticeConfig(
+    val startFrac: Float = 0f,
+    val endFrac: Float = 1f,
+    val audioTempoMultiplier: Float = 1.0f,
+    val autoPlay: Boolean = false,
+) {
+    init {
+        require(startFrac.isFinite() && startFrac in 0f..1f) {
+            "PracticeConfig.startFrac must be in 0f..1f, got $startFrac"
+        }
+        require(endFrac.isFinite() && endFrac in 0f..1f) {
+            "PracticeConfig.endFrac must be in 0f..1f, got $endFrac"
+        }
+        require(endFrac - startFrac >= MIN_SPAN_FRAC - 1e-4f) {
+            "PracticeConfig requires endFrac - startFrac >= $MIN_SPAN_FRAC, got ${endFrac - startFrac}"
+        }
+        require(audioTempoMultiplier.isFinite() && audioTempoMultiplier in MIN_TEMPO..MAX_TEMPO) {
+            "PracticeConfig.audioTempoMultiplier must be in $MIN_TEMPO..$MAX_TEMPO, got $audioTempoMultiplier"
+        }
+    }
+
+    val isFullTrack: Boolean get() = startFrac <= 0.001f && endFrac >= 0.999f
+
+    companion object {
+        const val MIN_SPAN_FRAC = 0.05f
+        const val MIN_TEMPO = 0.5f
+        const val MAX_TEMPO = 1.5f
+        val TEMPO_PRESETS = listOf(0.75f, 0.85f, 1.0f, 1.15f, 1.25f)
+    }
+}
+
+/**
  * Pure-Kotlin launch descriptor for single-track or sequential playlist gameplay.
  */
 @Immutable
@@ -51,6 +87,7 @@ data class GameLaunchConfig(
     val playOrder: PlaylistPlayOrder = PlaylistPlayOrder.IN_ORDER,
     val shuffleSeed: Long = 0L,
     val modifiers: Set<GameplayModifier> = emptySet(),
+    val practiceConfig: PracticeConfig? = null,
 ) {
     init {
         require(tracks.isNotEmpty()) { "GameLaunchConfig requires at least one track" }

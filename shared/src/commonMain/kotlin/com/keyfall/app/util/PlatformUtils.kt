@@ -6,7 +6,7 @@ import kotlin.math.roundToLong
 import kotlin.random.Random
 
 /** Shared Keyfall app version string displayed in settings & update checks. */
-const val KEYFALL_VERSION_NAME: String = "2.0.0"
+const val KEYFALL_VERSION_NAME: String = "3.0.0"
 
 expect val ioDispatcher: CoroutineDispatcher
 

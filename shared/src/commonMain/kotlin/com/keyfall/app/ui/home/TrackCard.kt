@@ -10,6 +10,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -46,6 +48,7 @@ import com.keyfall.app.util.format1f
 import com.keyfall.app.util.ioDispatcher
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TrackCard(
     track: Track,
@@ -58,6 +61,8 @@ fun TrackCard(
     onTogglePreview: () -> Unit,
     onDelete: (() -> Unit)?,
     onClick: () -> Unit,
+    isFullCombo: Boolean = false,
+    isAllPerfect: Boolean = false,
 ) {
     val colors = KeyfallTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -87,6 +92,7 @@ fun TrackCard(
         Difficulty.MEDIUM -> colors.accentSoft to colors.accent
         Difficulty.HARD -> colors.errorSoft to colors.error
         Difficulty.ENDLESS -> colors.goldSoft to colors.gold
+        Difficulty.EXPERT -> colors.buttonBg to colors.buttonFg
     }
 
     Surface(
@@ -122,9 +128,10 @@ fun TrackCard(
                 Spacer(modifier = Modifier.width(12.dp))
             }
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    itemVerticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (track.isHoliday) {
                         Surface(
@@ -196,6 +203,37 @@ fun TrackCard(
                             )
                         }
                     }
+                    if (isAllPerfect) {
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = colors.goldSoft,
+                            border = BorderStroke(1.dp, colors.gold.copy(alpha = 0.55f)),
+                        ) {
+                            Text(
+                                text = "AP",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.4.sp,
+                                color = colors.gold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    } else if (isFullCombo) {
+                        Surface(
+                            shape = RoundedCornerShape(7.dp),
+                            color = colors.accentSoft,
+                            border = BorderStroke(1.dp, colors.accent.copy(alpha = 0.45f)),
+                        ) {
+                            Text(
+                                text = "FC",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.4.sp,
+                                color = colors.accent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
                     if (bestScore > 0) {
                         Text(
                             text = "★".repeat(stars) + "☆".repeat(3 - stars),
@@ -222,23 +260,6 @@ fun TrackCard(
                                 color = colors.accent,
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             )
-                        }
-                    }
-                    if (onDelete != null) {
-                        Surface(
-                            onClick = onDelete,
-                            shape = CircleShape,
-                            color = colors.errorSoft,
-                            modifier = Modifier.size(22.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "✕",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = colors.error,
-                                )
-                            }
                         }
                     }
                 }
@@ -309,17 +330,41 @@ fun TrackCard(
                         }
                     }
                 }
-                if (bestScore > 0) {
+                if (bestScore > 0 || onDelete != null) {
                     Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "$bestScore",
-                        style = TextStyle(
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum",
-                            color = colors.textMuted,
-                        ),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (bestScore > 0) {
+                            Text(
+                                text = "$bestScore",
+                                style = TextStyle(
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFeatureSettings = "tnum",
+                                    color = colors.textMuted,
+                                ),
+                            )
+                        }
+                        if (onDelete != null) {
+                            Surface(
+                                onClick = onDelete,
+                                shape = CircleShape,
+                                color = colors.errorSoft,
+                                modifier = Modifier.size(26.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "✕",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.error,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

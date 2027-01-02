@@ -11,6 +11,7 @@ interface AudioClockController {
     fun prepare(filePath: String, muted: Boolean = false)
     fun start(speed: Float = 1.0f)
     fun setPlaybackSpeed(speed: Float)
+    fun seekTo(positionSec: Float) {}
     fun pause()
     fun resume()
     fun stopAndReset()
@@ -29,6 +30,8 @@ interface AudioClockController {
     fun activateStandbyAndStart(speed: Float)
 
     fun setErrorListener(listener: ((String) -> Unit)?) {}
+
+    fun setMuted(muted: Boolean) {}
 
     fun release()
 }

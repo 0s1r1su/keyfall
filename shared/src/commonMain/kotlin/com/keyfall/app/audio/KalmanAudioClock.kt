@@ -42,6 +42,8 @@ class KalmanAudioClock(startTimeSec: Float = 0f) {
     private var p01 = 0.0
     private var p11 = INIT_RATE_VAR
     private var lastReturnedTimeSec = tSong.toFloat()
+    private var consecutiveOutliers = 0
+    private var lastOutlierSign = 0
 
     var rejectedOutliersCount: Int = 0
         private set
@@ -93,6 +95,8 @@ class KalmanAudioClock(startTimeSec: Float = 0f) {
             p00 = INIT_POS_VAR
             p01 = 0.0
             p11 = INIT_RATE_VAR
+            consecutiveOutliers = 0
+            lastOutlierSign = 0
             val snapped = maxOf(lastReturnedTimeSec, tSong.toFloat())
             lastReturnedTimeSec = snapped
             return true
@@ -100,8 +104,32 @@ class KalmanAudioClock(startTimeSec: Float = 0f) {
 
         if (abs(y) > OUTLIER_THRESHOLD_SEC.toDouble()) {
             rejectedOutliersCount++
+            val sign = if (y >= 0.0) 1 else -1
+            if (sign == lastOutlierSign) {
+                consecutiveOutliers++
+            } else {
+                lastOutlierSign = sign
+                consecutiveOutliers = 1
+            }
+            if (consecutiveOutliers >= 6) {
+                // Sustained one-sided offset (e.g. post-freeze or Bluetooth glitch):
+                // re-anchor internal state cleanly while keeping external output monotonic.
+                tSong = z
+                p00 = INIT_POS_VAR
+                p01 = 0.0
+                p11 = INIT_RATE_VAR
+                consecutiveOutliers = 0
+                lastOutlierSign = 0
+                val resynced = tSong.toFloat()
+                if (resynced > lastReturnedTimeSec) {
+                    lastReturnedTimeSec = resynced
+                }
+                return true
+            }
             return false
         }
+        consecutiveOutliers = 0
+        lastOutlierSign = 0
 
         val s = p00 + MEASUREMENT_VAR
         val k0 = p00 / s
@@ -140,6 +168,8 @@ class KalmanAudioClock(startTimeSec: Float = 0f) {
         p11 = INIT_RATE_VAR
         lastReturnedTimeSec = safeStart.toFloat()
         rejectedOutliersCount = 0
+        consecutiveOutliers = 0
+        lastOutlierSign = 0
     }
 
     private fun sanitizeStart(value: Float): Double =

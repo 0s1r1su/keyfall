@@ -42,8 +42,8 @@ enum class TrackRank(val label: String, val order: Int) {
             entries.firstOrNull { it.name == name } ?: NONE
 
         fun compute(score: Int, accuracyPct: Int, finishedMelody: Boolean): TrackRank = when {
-            (finishedMelody && accuracyPct >= 55) || (score >= 220 && accuracyPct >= 65) -> S
-            score >= 120 || finishedMelody -> A
+            (finishedMelody && accuracyPct >= 82) || (score >= 220 && accuracyPct >= 88) -> S
+            (finishedMelody && accuracyPct >= 62) || (score >= 120 && accuracyPct >= 68) || finishedMelody -> A
             score >= 55 -> B
             score >= 15 -> C
             else -> NONE

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,13 +60,19 @@ import kotlin.math.roundToLong
 private enum class CalibrationPhase {
     IDLE,
     FLASH,
+    READY_CLICK,
     CLICK,
     DONE,
 }
 
 private const val CALIBRATION_PERIOD_SEC = 0.60f
 private const val CALIBRATION_PERIOD_NS = 600_000_000L
-private const val CALIBRATION_TAPS_PER_PHASE = 6
+private const val CALIBRATION_TAPS_PER_PHASE = 8
+
+private fun contrastingOnColor(bg: androidx.compose.ui.graphics.Color): androidx.compose.ui.graphics.Color {
+    val lum = 0.2126f * bg.red + 0.7152f * bg.green + 0.0722f * bg.blue
+    return if (lum > 0.52f) androidx.compose.ui.graphics.Color(0xFF141418) else androidx.compose.ui.graphics.Color.White
+}
 
 @Composable
 fun AudioOffsetOverlay(
@@ -125,8 +132,15 @@ fun AudioOffsetOverlay(
         }
     }
 
-    // Paired calibration wizard clock (visual-only flash phase -> audio-only click phase).
+    // Paired calibration wizard clock (visual-only flash phase -> short pause -> audio-only click phase).
     LaunchedEffect(wizardPhase) {
+        if (wizardPhase == CalibrationPhase.READY_CLICK) {
+            wizardBeatFlash = 0f
+            kotlinx.coroutines.delay(1400L)
+            wizardTapCount = 0
+            wizardPhase = CalibrationPhase.CLICK
+            return@LaunchedEffect
+        }
         if (wizardPhase != CalibrationPhase.FLASH && wizardPhase != CalibrationPhase.CLICK) {
             wizardBeatFlash = 0f
             return@LaunchedEffect
@@ -172,7 +186,7 @@ fun AudioOffsetOverlay(
                         val nextCount = idx + 1
                         if (nextCount >= CALIBRATION_TAPS_PER_PHASE) {
                             wizardTapCount = 0
-                            wizardPhase = CalibrationPhase.CLICK
+                            wizardPhase = CalibrationPhase.READY_CLICK
                         } else {
                             wizardTapCount = nextCount
                         }
@@ -219,6 +233,7 @@ fun AudioOffsetOverlay(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 460.dp)
                 .padding(horizontal = 24.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -445,7 +460,7 @@ fun AudioOffsetOverlay(
                         when (wizardPhase) {
                             CalibrationPhase.IDLE -> {
                                 Text(
-                                    text = "Точный замер: 6 тапов под вспышку, затем 6 тапов под звук.",
+                                    text = "Точный замер: 8 тапов под вспышку, пауза, затем 8 тапов под звук.",
                                     fontSize = 11.sp,
                                     color = colors.textMuted,
                                 )
@@ -487,11 +502,20 @@ fun AudioOffsetOverlay(
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = colors.gold,
-                                        contentColor = colors.buttonFg,
+                                        contentColor = contrastingOnColor(colors.gold),
                                     ),
                                 ) {
                                     Text("ТАП", fontWeight = FontWeight.Black, fontSize = 15.sp, letterSpacing = 1.5.sp)
                                 }
+                            }
+                            CalibrationPhase.READY_CLICK -> {
+                                Text(
+                                    text = "Приготовьтесь: сейчас начнётся звук…",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.accent,
+                                    modifier = Modifier.padding(vertical = 12.dp),
+                                )
                             }
                             CalibrationPhase.CLICK -> {
                                 Text(
@@ -509,7 +533,7 @@ fun AudioOffsetOverlay(
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = colors.accent,
-                                        contentColor = colors.buttonFg,
+                                        contentColor = contrastingOnColor(colors.accent),
                                     ),
                                 ) {
                                     Text("ТАП", fontWeight = FontWeight.Black, fontSize = 15.sp, letterSpacing = 1.5.sp)

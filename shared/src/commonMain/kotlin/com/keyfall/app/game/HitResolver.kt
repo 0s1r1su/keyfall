@@ -62,7 +62,8 @@ object HitResolver {
                 val tile = tiles[i]
                 if (tile.state != TileState.ACTIVE || tile.isStartTile) continue
                 val matchesLane = if (tile.hasSlant) {
-                    tile.lane == lane || abs(normalizedX - tile.centerXAtProgress(0f)) <= GameEngine.SLANT_HIT_HALF_WIDTH
+                    tile.laneFAtProgress(0f).roundToInt().coerceIn(0, GameEngine.LANE_COUNT - 1) == lane ||
+                        abs(normalizedX - tile.centerXAtProgress(0f)) <= GameEngine.SLANT_HIT_HALF_WIDTH
                 } else {
                     tile.lane == lane
                 }
@@ -91,9 +92,13 @@ object HitResolver {
             val tile = tiles[i]
             if (tile.state != TileState.HIT && tile.state != TileState.HOLDING) continue
             if (normalizedY < tile.topY - topPadding || normalizedY > tile.bottomY + bottomGrace) continue
-            if (tile.lane == lane ||
-                (tile.hasSlant && abs(normalizedX - tile.centerXAtY(normalizedY)) <= GameEngine.SLANT_HIT_HALF_WIDTH)
-            ) {
+            val matchesHitLane = if (tile.hasSlant) {
+                tile.laneFAtY(normalizedY).roundToInt().coerceIn(0, GameEngine.LANE_COUNT - 1) == lane ||
+                    abs(normalizedX - tile.centerXAtY(normalizedY)) <= GameEngine.SLANT_HIT_HALF_WIDTH
+            } else {
+                tile.lane == lane
+            }
+            if (matchesHitLane) {
                 return true
             }
         }

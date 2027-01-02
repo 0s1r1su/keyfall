@@ -22,7 +22,7 @@ data class CalibrationResult(
  */
 object CalibrationAnalyzer {
     const val MIN_OFFSET_MS = -150
-    const val MAX_OFFSET_MS = 280
+    const val MAX_OFFSET_MS = 450
     private const val IQR_MULTIPLIER = 1.5f
 
     fun analyze(

@@ -2,6 +2,7 @@
 
 package com.keyfall.app.util
 
+import com.keyfall.app.mir.MirDspFrameFeatures
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
@@ -20,6 +21,10 @@ private fun jsF32Set(arr: JsAny, idx: Int, value: Float): Unit = js("{ arr[idx] 
 
 private fun jsI32Len(arr: JsAny): Int = js("arr.length | 0")
 private fun jsI32Get(arr: JsAny, idx: Int): Int = js("arr[idx] | 0")
+
+private fun jsObjInt(obj: JsAny, key: String): Int = js("(obj && obj[key]) ? (obj[key] | 0) : 0")
+private fun jsObjDouble(obj: JsAny, key: String): Double = js("(obj && typeof obj[key] === 'number') ? obj[key] : 0")
+private fun jsObjF32(obj: JsAny, key: String): JsAny? = js("(obj && obj[key] instanceof Float32Array) ? obj[key] : null")
 
 internal fun ByteArray.toJsUint8Array(): JsAny {
     val out = jsU8New(size)
@@ -99,6 +104,7 @@ private fun jsLiveHigh(): Float = js("window.KeyfallHost.getLiveHigh()")
 private fun jsPrepareTrack(filePath: String, muted: Boolean, cb: (Boolean, String) -> Unit): Unit =
     js("window.KeyfallHost.prepareTrack(filePath, muted, cb)")
 private fun jsStartTrack(): Boolean = js("!!window.KeyfallHost.startTrack()")
+private fun jsSetTrackMuted(muted: Boolean): Unit = js("window.KeyfallHost.setTrackMuted(muted)")
 private fun jsPauseTrack(): Unit = js("window.KeyfallHost.pauseTrack()")
 private fun jsResumeTrack(): Unit = js("window.KeyfallHost.resumeTrack()")
 private fun jsStopTrack(): Unit = js("window.KeyfallHost.stopTrack()")
@@ -114,8 +120,19 @@ private fun jsStopPreviewClip(): Unit = js("window.KeyfallHost.stopPreviewClip()
 // ---------------------------------------------------------------------------
 // File picker, audio decoder, ONNX worker, storage, lifecycle
 // ---------------------------------------------------------------------------
-private fun jsPickAndStage(destTrackId: String, cb: (String, JsAny?, JsAny?, JsAny?) -> Unit): Unit =
+private fun jsPickAndStage(destTrackId: String, cb: (String, JsAny?, JsAny?, JsAny?, String?) -> Unit): Unit =
     js("window.KeyfallHost.pickAndStageAudioFile(destTrackId, cb)")
+private fun jsStageDropped(file: JsAny, destTrackId: String, cb: (String, JsAny?, JsAny?, JsAny?, String?) -> Unit): Unit =
+    js("window.KeyfallHost.stageDroppedFile(file, destTrackId, cb)")
+private fun jsOnFileDropped(cb: (JsAny) -> Unit): Unit =
+    js("window.KeyfallHost.onFileDropped(cb)")
+private fun jsRunMirDspWorker(
+    pcm: JsAny,
+    sampleRate: Int,
+    emitBeatThisMel: Boolean,
+    onProgress: (Float) -> Unit,
+    onDone: (Boolean, JsAny?) -> Unit,
+): Unit = js("window.KeyfallHost.runMirDspWorker(pcm, sampleRate, emitBeatThisMel, onProgress, onDone)")
 private fun jsDecodeAudioFromVfs(filePath: String, cb: (Boolean, JsAny?, Int, Double) -> Unit): Unit =
     js("window.KeyfallHost.decodeAudioFromVfs(filePath, cb)")
 private fun jsRunOnnx(
@@ -130,6 +147,12 @@ private fun jsOnAppBackground(cb: () -> Unit): Unit = js("window.KeyfallHost.onA
 private fun jsNotifyAppReady(): Unit = js("window.KeyfallHost.notifyAppReady()")
 private fun jsLsGet(key: String): String? = js("window.KeyfallHost.lsGet(key)")
 private fun jsLsSet(key: String, valStr: String): Unit = js("window.KeyfallHost.lsSet(key, valStr)")
+private fun jsExportJsonDownload(filename: String, jsonText: String): Unit =
+    js("window.KeyfallHost.exportJsonDownload(filename, jsonText)")
+private fun jsClearFileDropped(): Unit = js("window.KeyfallHost.onFileDropped(null)")
+
+private fun jsPickJsonText(cb: (String?) -> Unit): Unit =
+    js("window.KeyfallHost.pickJsonText(cb)")
 
 // ---------------------------------------------------------------------------
 // Public Kotlin-friendly wrappers
@@ -139,6 +162,7 @@ data class PickedAudioPayload(
     val pcm22050: FloatArray?,
     val artJpegBytes: ByteArray?,
     val artArgbPixels: IntArray?,
+    val externalChartsJson: String? = null,
 )
 
 data class DecodedVfsAudio(
@@ -201,6 +225,7 @@ object WebHost {
     fun prepareTrack(filePath: String, muted: Boolean, onDone: (Boolean, String) -> Unit) =
         jsPrepareTrack(filePath, muted, onDone)
     fun startTrack(): Boolean = jsStartTrack()
+    fun setTrackMuted(muted: Boolean) = jsSetTrackMuted(muted)
     fun pauseTrack() = jsPauseTrack()
     fun resumeTrack() = jsResumeTrack()
     fun stopTrack() = jsStopTrack()
@@ -215,17 +240,126 @@ object WebHost {
 
     suspend fun pickAndStageAudioFile(destTrackId: String): PickedAudioPayload =
         suspendCoroutine { cont ->
-            jsPickAndStage(destTrackId) { metaJson, pcm, jpeg, argb ->
+            jsPickAndStage(destTrackId) { metaJson, pcm, jpeg, argb, chartsJson ->
                 cont.resume(
                     PickedAudioPayload(
                         metaJson = metaJson,
                         pcm22050 = pcm?.toFloatArray(),
                         artJpegBytes = jpeg?.toByteArray(),
                         artArgbPixels = argb?.toIntArray(),
+                        externalChartsJson = chartsJson,
                     ),
                 )
             }
         }
+
+    suspend fun stageDroppedFile(file: JsAny, destTrackId: String): PickedAudioPayload =
+        suspendCoroutine { cont ->
+            jsStageDropped(file, destTrackId) { metaJson, pcm, jpeg, argb, chartsJson ->
+                cont.resume(
+                    PickedAudioPayload(
+                        metaJson = metaJson,
+                        pcm22050 = pcm?.toFloatArray(),
+                        artJpegBytes = jpeg?.toByteArray(),
+                        artArgbPixels = argb?.toIntArray(),
+                        externalChartsJson = chartsJson,
+                    ),
+                )
+            }
+        }
+
+    fun onFileDropped(cb: ((JsAny) -> Unit)?) {
+        if (cb != null) {
+            jsOnFileDropped(cb)
+        } else {
+            jsClearFileDropped()
+        }
+    }
+
+    suspend fun runMirDspWorker(
+        pcmMono: FloatArray,
+        sampleRate: Int,
+        emitBeatThisMel: Boolean,
+        onProgress: (Float) -> Unit = {},
+    ): MirDspFrameFeatures? = suspendCoroutine { cont ->
+        if (pcmMono.isEmpty()) {
+            cont.resume(null)
+            return@suspendCoroutine
+        }
+        jsRunMirDspWorker(
+            pcm = pcmMono.toJsFloat32Array(),
+            sampleRate = sampleRate,
+            emitBeatThisMel = emitBeatThisMel,
+            onProgress = onProgress,
+        ) { ok, obj ->
+            if (!ok || obj == null) {
+                cont.resume(null)
+                return@jsRunMirDspWorker
+            }
+            val frameCount = jsObjInt(obj, "frameCount")
+            val durationSec = jsObjDouble(obj, "durationSec").toFloat()
+            if (frameCount <= 0 || !durationSec.isFinite()) {
+                cont.resume(null)
+                return@jsRunMirDspWorker
+            }
+            fun readArr(key: String, expectedLen: Int): FloatArray? {
+                val arr = jsObjF32(obj, key)?.toFloatArray() ?: return null
+                if (arr.size != expectedLen) return null
+                for (i in arr.indices) {
+                    if (!arr[i].isFinite()) arr[i] = 0f
+                }
+                return arr
+            }
+            val onsetKick = readArr("onsetKick", frameCount)
+            val onsetSnare = readArr("onsetSnare", frameCount)
+            val onsetHat = readArr("onsetHat", frameCount)
+            val onsetMelody = readArr("onsetMelody", frameCount)
+            val harmonicEnergy = readArr("harmonicEnergy", frameCount)
+            val percussiveEnergy = readArr("percussiveEnergy", frameCount)
+            val spectralFlatness = readArr("spectralFlatness", frameCount)
+            val pitchMidi = readArr("pitchMidi", frameCount)
+            val pitchConfidence = readArr("pitchConfidence", frameCount)
+            val visBass = readArr("visBass", frameCount)
+            val visMid = readArr("visMid", frameCount)
+            val visHigh = readArr("visHigh", frameCount)
+            val chroma12 = readArr("chroma12", frameCount * 12)
+            if (onsetKick == null || onsetSnare == null || onsetHat == null || onsetMelody == null ||
+                harmonicEnergy == null || percussiveEnergy == null || spectralFlatness == null ||
+                pitchMidi == null || pitchConfidence == null || visBass == null ||
+                visMid == null || visHigh == null || chroma12 == null
+            ) {
+                cont.resume(null)
+                return@jsRunMirDspWorker
+            }
+            val btFrames = jsObjInt(obj, "beatThisMelFrames").coerceAtLeast(0)
+            val btMel = if (emitBeatThisMel && btFrames > 0) {
+                readArr("beatThisMel128", btFrames * 128) ?: FloatArray(0)
+            } else {
+                FloatArray(0)
+            }
+            cont.resume(
+                MirDspFrameFeatures(
+                    frameCount = frameCount,
+                    durationSec = durationSec,
+                    onsetKick = onsetKick,
+                    onsetSnare = onsetSnare,
+                    onsetHat = onsetHat,
+                    onsetMelody = onsetMelody,
+                    harmonicEnergy = harmonicEnergy,
+                    percussiveEnergy = percussiveEnergy,
+                    spectralFlatness = spectralFlatness,
+                    pitchMidi = pitchMidi,
+                    pitchConfidence = pitchConfidence,
+                    visBass = visBass,
+                    visMid = visMid,
+                    visHigh = visHigh,
+                    chroma12 = chroma12,
+                    beatThisMelFrames = if (btMel.isNotEmpty()) btFrames else 0,
+                    beatThisMel128 = btMel,
+                ),
+            )
+        }
+    }
 
     suspend fun decodeAudioFromVfs(filePath: String): DecodedVfsAudio? =
         suspendCoroutine { cont ->
@@ -269,4 +403,8 @@ object WebHost {
     fun notifyAppReady() = jsNotifyAppReady()
     fun lsGet(key: String): String? = jsLsGet(key)
     fun lsSet(key: String, value: String) = jsLsSet(key, value)
+    fun exportJsonDownload(filename: String, jsonText: String) = jsExportJsonDownload(filename, jsonText)
+    suspend fun pickJsonText(): String? = suspendCoroutine { cont ->
+        jsPickJsonText { text -> cont.resume(text) }
+    }
 }

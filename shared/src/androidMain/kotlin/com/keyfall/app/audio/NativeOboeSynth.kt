@@ -42,6 +42,7 @@ object NativeOboeSynth {
     @JvmStatic external fun nativeGetSharingMode(): Int
     @JvmStatic external fun nativeIsLowLatency(): Boolean
     @JvmStatic external fun nativeSetMuted(muted: Boolean)
+    @JvmStatic external fun nativeSetTimbre(timbreId: Int)
     @JvmStatic external fun nativePlayNote(freqHz: Float, gain: Float, decayRate: Float)
     @JvmStatic external fun nativeStartSustained(voiceId: Int, freqHz: Float, gain: Float, decayRate: Float)
     @JvmStatic external fun nativeStopSustained(voiceId: Int)

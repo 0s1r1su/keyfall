@@ -217,6 +217,49 @@ class ChartGeneratorTest {
 
         assertTrue("HARD must produce more chords/accompaniment density ($hardExtras) than EASY ($easyExtras)", hardExtras > easyExtras)
         assertTrue("HARD must produce more bent holds ($hardBentHolds) than EASY ($easyBentHolds)", hardBentHolds > easyBentHolds)
+
+        val expertTrack = easyTrack.copy(id = "cmp_expert", difficulty = Difficulty.EXPERT)
+        var expertExtras = 0
+        for (seed in testSeeds) {
+            val expertEvents = ChartGenerator.generateSynthChart(expertTrack, seed)
+            expertExtras += expertEvents.count { it.isChord } + expertEvents.sumOf { it.accompanimentTaps.size }
+        }
+        assertTrue("EXPERT must produce higher density ($expertExtras) than EASY ($easyExtras)", expertExtras > easyExtras)
+    }
+
+    @Test
+    fun difficultyOrdinalsPreserveBinaryChartCompatibility() {
+        assertEquals(0, Difficulty.EASY.ordinal)
+        assertEquals(1, Difficulty.MEDIUM.ordinal)
+        assertEquals(2, Difficulty.HARD.ordinal)
+        assertEquals(3, Difficulty.ENDLESS.ordinal)
+        assertEquals(4, Difficulty.EXPERT.ordinal)
+        assertEquals("Эксперт", Difficulty.EXPERT.label)
+    }
+
+    @Test
+    fun synthChartFeederIsDeterministicForFiniteBuiltInTracks() {
+        val track = TrackLibrary.byId("fur_elise")
+        var nextIdA = 1L
+        var nextIdB = 1L
+        val tilesA = mutableListOf<Tile>()
+        val tilesB = mutableListOf<Tile>()
+        val feederA = SynthChartFeeder(track, kotlin.random.Random(101))
+        val feederB = SynthChartFeeder(track, kotlin.random.Random(9999))
+        feederA.reset()
+        feederB.reset()
+        feederA.spawnUpTo(horizon = -4.0f, tiles = tilesA) { nextIdA++ }
+        feederB.spawnUpTo(horizon = -4.0f, tiles = tilesB) { nextIdB++ }
+
+        assertTrue("Expected non-empty spawned tiles", tilesA.size >= 16)
+        assertEquals(tilesA.size, tilesB.size)
+        for (i in tilesA.indices) {
+            assertEquals(tilesA[i].lane, tilesB[i].lane)
+            assertEquals(tilesA[i].midiNote, tilesB[i].midiNote)
+            assertEquals(tilesA[i].isLong, tilesB[i].isLong)
+            assertEquals(tilesA[i].isChord, tilesB[i].isChord)
+            assertEquals(tilesA[i].holdPath, tilesB[i].holdPath)
+        }
     }
 
     @Test

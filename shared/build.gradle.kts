@@ -63,6 +63,11 @@ val bundlePwaExtras by tasks.registering {
         val out = distDir.get().asFile
         if (!out.exists()) out.mkdirs()
 
+        // Strip source maps from production PWA dist to save ~1.7 MB
+        out.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".map", ignoreCase = true) }
+            .forEach { it.delete() }
+
         // Empty .nojekyll so GitHub Pages serves dotfiles and raw .wasm/.mjs cleanly
         out.resolve(".nojekyll").writeText("")
 
@@ -71,7 +76,7 @@ val bundlePwaExtras by tasks.registering {
         if (modelFile.exists()) {
             modelFile.copyTo(modelsDir.resolve("keyfall_net_v1.onnx"), overwrite = true)
         } else {
-            logger.warn("Missing ONNX model at ${modelFile.absolutePath}")
+            throw org.gradle.api.GradleException("Missing required ONNX model at ${modelFile.absolutePath}")
         }
         if (licenseFile.exists()) {
             licenseFile.copyTo(modelsDir.resolve("BEAT_THIS_LICENSE.txt"), overwrite = true)
@@ -97,7 +102,7 @@ val bundlePwaExtras by tasks.registering {
         }
         val missing = ortFiles - found
         if (missing.isNotEmpty()) {
-            logger.warn("onnxruntime-web dist files not found in ${searchRoot.absolutePath}: $missing")
+            throw org.gradle.api.GradleException("Required onnxruntime-web dist files not found in ${searchRoot.absolutePath}: $missing")
         }
     }
 }

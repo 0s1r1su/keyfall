@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.js.ExperimentalWasmJsInterop::class)
+
 package com.keyfall.app.data
 
 import com.keyfall.app.audio.AudioSpectrumTimeline
@@ -10,6 +12,7 @@ import com.keyfall.app.game.Track
 import com.keyfall.app.mir.GripMode
 import com.keyfall.app.mir.PhaseBChartSynthesizer
 import com.keyfall.app.util.AppLog
+import com.keyfall.app.util.PickedAudioPayload
 import com.keyfall.app.util.PlatformFs
 import com.keyfall.app.util.WebHost
 import com.keyfall.app.util.randomUuidShort
@@ -17,6 +20,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -80,6 +84,17 @@ class WebCustomTrackRepository(
             val chartPath = CommonKfChartCodec.chartPathFor(chartsDirPath, entry.id, diff, unifiedGrip)
             val cachedChart = CommonKfChartCodec.readPath(chartPath, diff, unifiedGrip)
                 ?.takeIf { it.isNotEmpty() }
+                ?.let { notes ->
+                    if (ExternalChartImporter.hasVisualOverlaps(notes, diff)) {
+                        val sanitized = ExternalChartImporter.sanitizeForKeyfall(notes, diff)
+                        if (sanitized.isNotEmpty()) {
+                            runCatching {
+                                CommonKfChartCodec.writePath(chartPath, sanitized, maxOf(entry.durationSec, sanitized.last().let { it.timeSec + it.durationSec }), diff, unifiedGrip)
+                            }
+                            sanitized
+                        } else notes
+                    } else notes
+                }
             val finalNotes: List<TimedBeatNote> = cachedChart ?: run {
                 val mir = effectiveMirPath?.let { CommonKfMirCodec.readPath(it) }
                 if (mir != null) {
@@ -138,9 +153,10 @@ class WebCustomTrackRepository(
     }
 
     /**
-     * Opens the browser file picker, stores audio in IndexedDB `audio_blobs`, extracts tags/cover art,
-     * runs chunked `PureKotlinMirDsp` + optional ONNX Worker (`keyfall_net_v1.onnx`), and saves `.kfmir` + `.kfchart`.
-     * Returns `null` if the user cancelled the file dialog.
+     * Opens the browser file picker (audio or `.osz`/`.zip` chart archive), stores audio in IndexedDB
+     * `audio_blobs`, extracts tags/cover art and any authored `.osu`/`.sm`/`.ssc` charts, runs
+     * `mir-dsp-worker.js` (with `PureKotlinMirDsp` fallback) + optional ONNX Worker, and saves
+     * `.kfmir` + `.kfchart`. Returns `null` if the user cancelled the file dialog.
      */
     suspend fun pickAndImport(
         difficulty: Difficulty,
@@ -149,6 +165,52 @@ class WebCustomTrackRepository(
     ): Track? {
         val id = "custom_${randomUuidShort(8)}"
         val picked = WebHost.pickAndStageAudioFile(id)
+        return importStagedPayload(id, picked, difficulty, useProMl, onProgress)
+    }
+
+    /**
+     * Stages and imports a dropped browser `File` (audio or `.osz`/`.zip` archive).
+     */
+    suspend fun importDroppedFile(
+        file: JsAny,
+        difficulty: Difficulty,
+        useProMl: Boolean,
+        onProgress: (Float) -> Unit = {},
+    ): Track? {
+        val id = "custom_${randomUuidShort(8)}"
+        val picked = WebHost.stageDroppedFile(file, id)
+        return importStagedPayload(id, picked, difficulty, useProMl, onProgress)
+    }
+
+    private fun parseExternalChartsJson(chartsJson: String?): List<ParsedExternalChart> {
+        if (chartsJson.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = json.parseToJsonElement(chartsJson).jsonArray
+            val out = ArrayList<ParsedExternalChart>()
+            for (el in arr) {
+                val obj = el.jsonObject
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                val text = obj["text"]?.jsonPrimitive?.contentOrNull ?: continue
+                val parsed = runCatching { ExternalChartImporter.parseChart(name, text) }
+                    .onFailure { AppLog.w(TAG, "Skipping unreadable chart $name in archive", it) }
+                    .getOrDefault(emptyList())
+                for (chart in parsed) {
+                    if (chart.notes.isNotEmpty()) out.add(chart)
+                }
+            }
+            out
+        }.onFailure {
+            AppLog.w(TAG, "Failed to parse externalChartsJson payload", it)
+        }.getOrDefault(emptyList())
+    }
+
+    private suspend fun importStagedPayload(
+        id: String,
+        picked: PickedAudioPayload,
+        difficulty: Difficulty,
+        useProMl: Boolean,
+        onProgress: (Float) -> Unit,
+    ): Track? {
         val metaObj = json.parseToJsonElement(picked.metaJson).jsonObject
         val status = metaObj["status"]?.jsonPrimitive?.contentOrNull ?: "error"
         if (status == "cancelled") return null
@@ -164,17 +226,23 @@ class WebCustomTrackRepository(
         val metaArtist = metaObj["artist"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val sampleRate = metaObj["sampleRate"]?.jsonPrimitive?.intOrNull ?: 22050
         val durationSec = metaObj["durationSec"]?.jsonPrimitive?.floatOrNull ?: 0f
-        val pcm = picked.pcm22050 ?: error("Не удалось декодировать PCM аудио")
 
         val effectiveGrip = GripMode.TWO_THUMB
         val mirPath = CommonKfMirCodec.sidecarPathFor(destPath)
-        val chartPath = CommonKfChartCodec.chartPathFor(chartsDirPath, id, difficulty, effectiveGrip)
+        val writtenChartPaths = ArrayList<String>()
         val artPath = "$destPath.art.jpg"
         val palPath = "$destPath.pal"
 
         try {
+            val pcm = picked.pcm22050 ?: error("Не удалось декодировать PCM аудио")
             onProgress(0.08f)
 
+            val authoredCharts = parseExternalChartsJson(picked.externalChartsJson)
+            val previewChart = ExternalChartImporter.pickBestChartForDifficulty(authoredCharts, difficulty)
+            val chartTitle = previewChart?.title?.trim().orEmpty()
+            val chartArtist = previewChart?.artist?.trim().orEmpty()
+
+            // Phase A: extract .kfmir even for .osz/.sm/.ssc so live spectrum & drops work
             val mirData = WebAudioBeatAnalyzer.analyzePhaseA(
                 pcmMono = pcm,
                 sampleRate = sampleRate,
@@ -184,10 +252,31 @@ class WebCustomTrackRepository(
 
             CommonKfMirCodec.writePath(mirPath, mirData)
 
-            val notes = PhaseBChartSynthesizer.synthesize(mirData, difficulty, effectiveGrip)
-            require(notes.isNotEmpty()) { "В файле не удалось распознать ритм" }
-
-            CommonKfChartCodec.writePath(chartPath, notes, mirData.durationSec, difficulty, effectiveGrip)
+            // Phase B: persist authored charts from archive into .kfchart (or synthesize from MIR)
+            val authoredByDifficulty = ExternalChartImporter.mapChartsToDifficulties(authoredCharts, difficulty)
+            val selectedAuthored = authoredByDifficulty[difficulty]
+            val notes = if (selectedAuthored != null && selectedAuthored.notes.isNotEmpty()) {
+                for ((mappedDiff, chart) in authoredByDifficulty) {
+                    if (chart.notes.isEmpty()) continue
+                    val targetChartPath = CommonKfChartCodec.chartPathFor(chartsDirPath, id, mappedDiff, effectiveGrip)
+                    CommonKfChartCodec.writePath(
+                        targetChartPath,
+                        chart.notes,
+                        maxOf(mirData.durationSec, chart.durationSec),
+                        mappedDiff,
+                        effectiveGrip,
+                    )
+                    writtenChartPaths.add(targetChartPath)
+                }
+                selectedAuthored.notes
+            } else {
+                val synthesized = PhaseBChartSynthesizer.synthesize(mirData, difficulty, effectiveGrip)
+                require(synthesized.isNotEmpty()) { "В файле не удалось распознать ритм" }
+                val chartPath = CommonKfChartCodec.chartPathFor(chartsDirPath, id, difficulty, effectiveGrip)
+                CommonKfChartCodec.writePath(chartPath, synthesized, mirData.durationSec, difficulty, effectiveGrip)
+                writtenChartPaths.add(chartPath)
+                synthesized
+            }
             onProgress(0.94f)
 
             var finalArtPath: String? = null
@@ -204,8 +293,11 @@ class WebCustomTrackRepository(
                 finalArtPath = artPath
             }
 
-            val title = metaTitle.ifBlank { displayName.substringBeforeLast('.').ifBlank { "Мой трек" } }
-            val artist = metaArtist.ifBlank { "Свой трек" }
+            val title = chartTitle.ifBlank {
+                metaTitle.ifBlank { displayName.substringBeforeLast('.').ifBlank { "Мой трек" } }
+            }
+            val artist = chartArtist.ifBlank { metaArtist.ifBlank { "Свой трек" } }
+            val effectiveBpm = selectedAuthored?.primaryBpm?.takeIf { it > 0f } ?: mirData.primaryBpm
             val baseSpeed = ChartGenerator.defaultAudioBaseSpeed(difficulty)
             val newTrack = Track(
                 id = id,
@@ -238,7 +330,7 @@ class WebCustomTrackRepository(
                 albumBgTintArgb = palette?.backgroundTintArgb,
                 albumArtChecked = true,
                 mirCachePath = mirPath,
-                primaryBpm = mirData.primaryBpm,
+                primaryBpm = effectiveBpm,
                 gripMode = effectiveGrip.name,
                 proMlUsed = mirData.proMlUsed,
                 noteCount = notes.size,
@@ -253,7 +345,7 @@ class WebCustomTrackRepository(
             mirPathByTrackId.remove(id)
             PlatformFs.delete(destPath)
             PlatformFs.delete(mirPath)
-            PlatformFs.delete(chartPath)
+            for (chartPath in writtenChartPaths) PlatformFs.delete(chartPath)
             PlatformFs.delete(artPath)
             PlatformFs.delete(palPath)
             throw e
@@ -273,7 +365,18 @@ class WebCustomTrackRepository(
         val effectiveGrip = GripMode.TWO_THUMB
         val chartPath = CommonKfChartCodec.chartPathFor(chartsDirPath, track.id, difficulty, effectiveGrip)
         val cached = CommonKfChartCodec.readPath(chartPath, difficulty, effectiveGrip)
-        if (!cached.isNullOrEmpty()) return cached
+        if (!cached.isNullOrEmpty()) {
+            if (ExternalChartImporter.hasVisualOverlaps(cached, difficulty)) {
+                val sanitized = ExternalChartImporter.sanitizeForKeyfall(cached, difficulty)
+                if (sanitized.isNotEmpty()) {
+                    runCatching {
+                        CommonKfChartCodec.writePath(chartPath, sanitized, maxOf(track.durationSec, sanitized.last().let { it.timeSec + it.durationSec }), difficulty, effectiveGrip)
+                    }
+                    return sanitized
+                }
+            }
+            return cached
+        }
 
         val audioPath = track.audioFilePath
         if (audioPath != null) {

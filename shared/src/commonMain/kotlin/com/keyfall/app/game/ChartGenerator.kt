@@ -22,6 +22,7 @@ object ChartGenerator {
         Difficulty.MEDIUM -> 0.74f
         Difficulty.HARD -> 0.86f
         Difficulty.ENDLESS -> 0.74f
+        Difficulty.EXPERT -> 0.96f
     }
 
     /**
@@ -213,7 +214,7 @@ object ChartGenerator {
                 motifRemaining = when (track.difficulty) {
                     Difficulty.EASY -> rng.nextInt(4, 7)
                     Difficulty.MEDIUM -> rng.nextInt(4, 8)
-                    Difficulty.HARD, Difficulty.ENDLESS -> rng.nextInt(4, 9)
+                    Difficulty.HARD, Difficulty.ENDLESS, Difficulty.EXPERT -> rng.nextInt(4, 9)
                 }
                 motifStep = rng.nextInt(LANE_COUNT)
                 trillA = if (rng.nextBoolean()) 0 else 1
@@ -259,9 +260,10 @@ object ChartGenerator {
                     prevChordLanes.isEmpty() &&
                     height >= BASE_TILE_HEIGHT * 1.85f &&
                     rng.nextFloat() < when (track.difficulty) {
-                        Difficulty.EASY -> 0.25f
-                        Difficulty.MEDIUM -> 0.50f
-                        Difficulty.HARD, Difficulty.ENDLESS -> 0.65f
+                        Difficulty.EASY -> 0.20f
+                        Difficulty.MEDIUM -> 0.48f
+                        Difficulty.HARD, Difficulty.ENDLESS -> 0.68f
+                        Difficulty.EXPERT -> 0.82f
                     }
 
                 if (wantAccompaniment) {
@@ -270,6 +272,7 @@ object ChartGenerator {
                         Difficulty.EASY -> 1
                         Difficulty.MEDIUM -> if (maxFittingTaps >= 2 && rng.nextFloat() < 0.55f) 2 else 1
                         Difficulty.HARD, Difficulty.ENDLESS -> if (maxFittingTaps >= 2) 2 else 1
+                        Difficulty.EXPERT -> maxFittingTaps
                     }.coerceAtMost(maxFittingTaps)
 
                     // Put the taps on the lagging half and the hold on the opposite half
@@ -360,8 +363,9 @@ object ChartGenerator {
                 val chordChance = when (track.difficulty) {
                     Difficulty.EASY -> 0f
                     Difficulty.MEDIUM -> 0.10f
-                    Difficulty.HARD -> 0.16f
+                    Difficulty.HARD -> 0.17f
                     Difficulty.ENDLESS -> 0.18f
+                    Difficulty.EXPERT -> 0.25f
                 }
 
                 val allowChord = !isFirstOrLast &&
@@ -394,8 +398,10 @@ object ChartGenerator {
                     )
                     prevChordLanes = setOf(lane, secondLane)
                     chordCooldown = when (track.difficulty) {
-                        Difficulty.MEDIUM -> 6
-                        else -> 4
+                        Difficulty.EASY -> 6
+                        Difficulty.MEDIUM -> 5
+                        Difficulty.HARD, Difficulty.ENDLESS -> 4
+                        Difficulty.EXPERT -> 3
                     }
                 } else {
                     events.add(
@@ -636,6 +642,7 @@ object ChartGenerator {
             Difficulty.MEDIUM -> 9
             Difficulty.HARD -> 5
             Difficulty.ENDLESS -> 5
+            Difficulty.EXPERT -> 4
         }
         var chordCooldown = 3
 
@@ -708,6 +715,14 @@ object ChartGenerator {
                 roll < 0.88f -> MotifKind.ZIG_ZAG
                 else -> MotifKind.SPLIT_ROLL
             }
+            Difficulty.EXPERT -> when {
+                roll < 0.16f -> MotifKind.CONTOUR
+                roll < 0.34f -> MotifKind.STAIR_UP
+                roll < 0.52f -> MotifKind.STAIR_DOWN
+                roll < 0.70f -> MotifKind.TRILL
+                roll < 0.86f -> MotifKind.ZIG_ZAG
+                else -> MotifKind.SPLIT_ROLL
+            }
         }
     }
 
@@ -715,12 +730,12 @@ object ChartGenerator {
         val minMult = when (difficulty) {
             Difficulty.EASY -> 1.65f
             Difficulty.MEDIUM -> 1.85f
-            Difficulty.HARD, Difficulty.ENDLESS -> 2.05f
+            Difficulty.HARD, Difficulty.ENDLESS, Difficulty.EXPERT -> 2.05f
         }
         val maxMult = when (difficulty) {
             Difficulty.EASY -> 2.15f
             Difficulty.MEDIUM -> 2.40f
-            Difficulty.HARD, Difficulty.ENDLESS -> 2.60f
+            Difficulty.HARD, Difficulty.ENDLESS, Difficulty.EXPERT -> 2.60f
         }
         val mult = maxOf(beats, minMult + rng.nextFloat() * 0.25f).coerceIn(minMult, maxMult)
         return BASE_TILE_HEIGHT * mult
@@ -753,6 +768,7 @@ object ChartGenerator {
             Difficulty.EASY -> 0.14f
             Difficulty.MEDIUM -> 0.22f
             Difficulty.HARD, Difficulty.ENDLESS -> 0.28f
+            Difficulty.EXPERT -> 0.34f
         }
         if (rng.nextFloat() >= slantChance) return emptyList()
         return if (difficulty != Difficulty.EASY && rng.nextFloat() < 0.35f) {
@@ -810,6 +826,15 @@ object ChartGenerator {
                     else -> listOf(HoldNode(0f, startLane), HoldNode(0.5f, stepTowardCenter), HoldNode(1f, twoLaneTarget))
                 }
             }
+            Difficulty.EXPERT -> {
+                val roll = rng.nextFloat()
+                when {
+                    roll < 0.54f -> emptyList()
+                    roll < 0.76f -> listOf(HoldNode(0f, startLane), HoldNode(1f, stepTowardCenter))
+                    roll < 0.90f -> listOf(HoldNode(0f, startLane), HoldNode(1f, twoLaneTarget))
+                    else -> listOf(HoldNode(0f, startLane), HoldNode(0.5f, stepTowardCenter), HoldNode(1f, twoLaneTarget))
+                }
+            }
         }
     }
 
@@ -843,7 +868,7 @@ object ChartGenerator {
         val mod = when (difficulty) {
             Difficulty.EASY -> 5
             Difficulty.MEDIUM -> 4
-            Difficulty.HARD, Difficulty.ENDLESS -> 3
+            Difficulty.HARD, Difficulty.ENDLESS, Difficulty.EXPERT -> 3
         }
         if (seedIndex % mod != 0) return emptyList()
 
@@ -872,7 +897,7 @@ object ChartGenerator {
 
         return when {
             difficulty == Difficulty.EASY -> listOf(HoldNode(0f, startLane), HoldNode(1f, sameHalfPartner))
-            durationSec >= 0.90f && difficulty == Difficulty.HARD && seedIndex % 6 == 0 -> listOf(
+            durationSec >= 0.90f && (difficulty == Difficulty.HARD || difficulty == Difficulty.EXPERT) && seedIndex % 6 == 0 -> listOf(
                 HoldNode(0f, startLane),
                 HoldNode(0.5f, crossMid),
                 HoldNode(1f, stepTowardCenter),

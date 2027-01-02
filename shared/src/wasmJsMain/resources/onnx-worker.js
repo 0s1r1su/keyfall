@@ -20,8 +20,7 @@ function ensureOrt() {
     importScripts('./ort/ort.wasm.min.js');
     ort.env.wasm.wasmPaths = ORT_DIR;
   } catch (err) {
-    importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js');
-    ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+    throw new Error('Failed to load bundled ONNX Runtime (./ort/ort.wasm.min.js): ' + (err && err.message ? err.message : String(err)));
   }
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
@@ -94,7 +93,7 @@ function chunkBlendWeight(localIdx, validFrames, isFirst, isLast) {
 function normalizeBlended(sum, weights) {
   const out = new Float32Array(sum.length);
   for (let i = 0; i < sum.length; i++) {
-    out[i] = weights[i] > 1e-6 ? sum[i] / weights[i] : 0;
+    out[i] = weights[i] > 1e-6 ? sum[i] / weights[i] : -10.0;
   }
   return out;
 }
@@ -125,6 +124,10 @@ async function runInference({ requestId, melBuffer, numFrames }) {
 
     const chunkBuf = new Float32Array(CHUNK_FRAMES * MEL_BINS);
     const step = CHUNK_FRAMES - OVERLAP_FRAMES;
+    const totalChunks = numFrames <= CHUNK_FRAMES
+      ? 1
+      : Math.ceil((numFrames - CHUNK_FRAMES) / step) + 1;
+    let doneChunks = 0;
     let start = 0;
 
     while (start < numFrames) {
@@ -162,6 +165,13 @@ async function runInference({ requestId, melBuffer, numFrames }) {
       for (const k of Object.keys(outputs)) {
         if (outputs[k] && typeof outputs[k].dispose === 'function') outputs[k].dispose();
       }
+      doneChunks++;
+      self.postMessage({
+        type: 'progress',
+        requestId,
+        doneChunks,
+        totalChunks,
+      });
       if (isLast) break;
       start += step;
     }

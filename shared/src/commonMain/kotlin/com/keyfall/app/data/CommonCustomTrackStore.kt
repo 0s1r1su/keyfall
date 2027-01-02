@@ -92,7 +92,11 @@ class CommonCustomTrackStore(private val dirPath: String) {
             return@withLock LoadResult.Corrupted(backup, PlatformFs.fileName(backup))
         }
 
-        if (raw.isBlank()) return@withLock LoadResult.Ok(emptyList())
+        if (raw.isBlank()) {
+            AppLog.w(TAG, "Empty tracks index detected; quarantining $INDEX_FILENAME")
+            val backup = quarantineCorruptFileLocked()
+            return@withLock LoadResult.Corrupted(backup, PlatformFs.fileName(backup))
+        }
 
         try {
             val element = json.parseToJsonElement(raw)

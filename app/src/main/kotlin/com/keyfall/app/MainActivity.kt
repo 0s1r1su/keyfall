@@ -19,11 +19,14 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.keyfall.app.BuildConfig
+import com.keyfall.app.data.UpdateChecker
 import com.keyfall.app.ui.AppViewModel
 import com.keyfall.app.ui.game.GameScreen
 import com.keyfall.app.ui.game.GameViewModel
 import com.keyfall.app.ui.home.HomeScreen
 import com.keyfall.app.ui.theme.AlabasterBg
+import com.keyfall.app.ui.theme.CyberDayBg
+import com.keyfall.app.ui.theme.CyberNightBg
 import com.keyfall.app.ui.theme.GameTheme
 import com.keyfall.app.ui.theme.KeyfallTheme
 import com.keyfall.app.ui.theme.NightBg
@@ -67,9 +70,53 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val backupExportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/json")
+            ) { uri ->
+                if (uri != null) {
+                    runCatching {
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(vm.exportBackupJson().toByteArray(Charsets.UTF_8))
+                        }
+                    }.onFailure {
+                        AppLog.w(TAG, "Failed to export backup JSON", it)
+                        vm.reportLibraryError("Не удалось сохранить файл бэкапа")
+                    }
+                }
+            }
+
+            val backupImportLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) {
+                    runCatching {
+                        val maxChars = com.keyfall.app.data.CommonScoreStore.MAX_BACKUP_CHARS
+                        contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                            val sb = StringBuilder()
+                            val buf = CharArray(8192)
+                            while (true) {
+                                val read = reader.read(buf)
+                                if (read <= 0) break
+                                sb.append(buf, 0, read)
+                                if (sb.length > maxChars) {
+                                    throw IllegalArgumentException("Файл бэкапа превышает 2 МБ")
+                                }
+                            }
+                            sb.toString()
+                        }
+                    }.onSuccess { text ->
+                        if (!text.isNullOrBlank()) vm.importBackupJson(text)
+                    }.onFailure {
+                        AppLog.w(TAG, "Failed to import backup JSON", it)
+                        vm.reportLibraryError(it.message ?: "Не удалось прочитать файл бэкапа")
+                    }
+                }
+            }
+
             LaunchedEffect(uiState.darkTheme, uiState.gameTheme) {
                 val barColor = when (uiState.gameTheme) {
                     GameTheme.WINTER_HOLIDAY -> if (uiState.darkTheme) WinterNightBg else WinterDayBg
+                    GameTheme.CYBER_NEON -> if (uiState.darkTheme) CyberNightBg else CyberDayBg
                     GameTheme.NEON, GameTheme.ALBUM_ADAPTIVE -> if (uiState.darkTheme) NightBg else AlabasterBg
                 }
                 if (uiState.darkTheme) {
@@ -109,15 +156,23 @@ class MainActivity : ComponentActivity() {
                             onDismissLibraryError = vm::dismissLibraryError,
                             onRequestImportAudio = { diff ->
                                 vm.pendingImportDifficulty = diff
-                                audioPickerLauncher.launch(
-                                    arrayOf("audio/*", "application/ogg", "application/x-flac")
-                                )
+                                audioPickerLauncher.launch(arrayOf("*/*"))
                             },
                             onDeleteCustomTrack = vm::deleteCustomTrack,
                             onChangeAudioOffset = vm::setAudioOffsetMs,
                             onPlayCalibrationTick = vm::playCalibrationTick,
                             onToggleSound = vm::toggleSound,
                             onToggleHaptics = vm::toggleHaptics,
+                            onToggleHitSounds = vm::toggleHitSounds,
+                            onToggleReduceMotion = vm::toggleReduceMotion,
+                            onTogglePerspective25D = vm::togglePerspective25D,
+                            onSelectTimbreIndex = vm::setSynthTimbreIndex,
+                            onChangeLaneKeys = vm::setLaneKeys,
+                            onExportBackup = { backupExportLauncher.launch("keyfall-backup.json") },
+                            onImportBackup = { backupImportLauncher.launch(arrayOf("application/json", "text/plain")) },
+                            onStartPractice = { track, practiceConfig, speed, diff, modifiers ->
+                                vm.launchPracticeTrack(track, practiceConfig, speed, diff, modifiers)
+                            },
                             onToggleTheme = vm::toggleTheme,
                             onCycleQuickGameTheme = vm::cycleQuickGameTheme,
                             onSetGameTheme = vm::setGameTheme,
@@ -172,11 +227,16 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             onOpenUpdate = { info ->
-                                try {
-                                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
-                                } catch (e: Exception) {
-                                    AppLog.w(TAG, "Failed to open update URL: ${info.downloadUrl}", e)
-                                    vm.reportLibraryError("Не удалось открыть страницу обновления")
+                                if (!UpdateChecker.isTrustedUpdateUrl(info.downloadUrl)) {
+                                    AppLog.w(TAG, "Blocked untrusted update URL: ${info.downloadUrl}")
+                                    vm.reportLibraryError("Заблокирована небезопасная ссылка обновления")
+                                } else {
+                                    try {
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
+                                    } catch (e: Exception) {
+                                        AppLog.w(TAG, "Failed to open update URL: ${info.downloadUrl}", e)
+                                        vm.reportLibraryError("Не удалось открыть страницу обновления")
+                                    }
                                 }
                             },
                         )
@@ -191,6 +251,10 @@ class MainActivity : ComponentActivity() {
                             gameViewModel = gameVm,
                             synth = vm.synth,
                             hapticsEnabled = uiState.hapticsEnabled,
+                            hitSoundsEnabled = uiState.hitSoundsEnabled,
+                            reduceMotion = uiState.reduceMotion,
+                            perspective25D = uiState.perspective25D,
+                            laneKeys = uiState.laneKeys,
                             audioOffsetMs = uiState.audioOffsetMs,
                             bestScoreBefore = bestBefore,
                             darkTheme = uiState.darkTheme,

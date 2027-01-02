@@ -28,7 +28,8 @@ data class StructureAnalysisResult(
  * 3. Pick novelty peaks (minimum spacing 8 beats) snapped to nearest downbeats to form
  *    contiguous half-open sections `[startBeatIdx, endBeatIdx)`.
  * 4. Classify each segment into `INTRO`, `VERSE`, `BREAKDOWN`, `BUILDUP`, or `CHORUS_DROP`.
- * 5. Discover non-overlapping off-diagonal motif pairs (`cos >= 0.85`) with alternating lane
+ * 5. Discover non-overlapping off-diagonal motif pairs (`cos >= 0.85`, tolerant to `±1..2`
+ *    semitone key modulation via cyclic chroma shift) with alternating lane
  *    mirroring (`mirrorLanes = (dstOccurrence % 2 == 1)`).
  * 6. Select FEVER gold-tile candidates strictly inside `CHORUS_DROP` (or top-energy fallback
  *    sections) with minimum spacing `>= 2.2 s`.
@@ -47,6 +48,8 @@ object StructureSsmAnalyzer {
     private const val NOVELTY_STD_FACTOR = 0.65f
     private const val MOTIF_SIMILARITY_THRESHOLD = 0.85f
     private const val MIN_GOLD_SPACING_SEC = 2.2f
+    private const val BRICKWALL_DRIVE_SPREAD_MIN = 0.12f
+    private val MOTIF_CHROMA_SHIFTS = intArrayOf(0, 1, -1, 2, -2)
 
     // Precomputed Gaussian-tapered 16x16 Foote checkerboard kernel (positive quadrant weights sum to 1.0)
     private val footeKernel: FloatArray by lazy {
@@ -389,7 +392,9 @@ object StructureSsmAnalyzer {
         val m = sectionStarts.size
         val rawEnergy = FloatArray(m)
         val rawBass = FloatArray(m)
+        val rawHigh = FloatArray(m)
         val rawHarm = FloatArray(m)
+        val rawPerc = FloatArray(m)
         val rawKick = FloatArray(m)
         val rawOnset = FloatArray(m)
         val highSlope = FloatArray(m)
@@ -397,7 +402,9 @@ object StructureSsmAnalyzer {
 
         var maxRawEnergy = 0f
         var maxRawBass = 0f
+        var maxRawHigh = 0f
         var maxRawHarm = 0f
+        var maxRawPerc = 0f
         var maxRawKick = 0f
         var maxRawOnset = 0f
 
@@ -408,7 +415,9 @@ object StructureSsmAnalyzer {
 
             var eSum = 0f
             var bassSum = 0f
+            var highSum = 0f
             var harmSum = 0f
+            var percSum = 0f
             var kickSum = 0f
             var onsetSum = 0f
 
@@ -417,44 +426,73 @@ object StructureSsmAnalyzer {
                 val e = if (visE > 1e-6f) visE else beatHarm[i] + beatPerc[i]
                 eSum += e
                 bassSum += beatBass[i]
+                highSum += beatHigh[i]
                 harmSum += beatHarm[i]
+                percSum += beatPerc[i]
                 kickSum += beatKick[i]
                 onsetSum += beatOnset[i]
             }
 
             rawEnergy[s] = eSum / len
             rawBass[s] = bassSum / len
+            rawHigh[s] = highSum / len
             rawHarm[s] = harmSum / len
+            rawPerc[s] = percSum / len
             rawKick[s] = kickSum / len
             rawOnset[s] = onsetSum / len
 
             if (rawEnergy[s] > maxRawEnergy) maxRawEnergy = rawEnergy[s]
             if (rawBass[s] > maxRawBass) maxRawBass = rawBass[s]
+            if (rawHigh[s] > maxRawHigh) maxRawHigh = rawHigh[s]
             if (rawHarm[s] > maxRawHarm) maxRawHarm = rawHarm[s]
+            if (rawPerc[s] > maxRawPerc) maxRawPerc = rawPerc[s]
             if (rawKick[s] > maxRawKick) maxRawKick = rawKick[s]
             if (rawOnset[s] > maxRawOnset) maxRawOnset = rawOnset[s]
         }
 
         val energyNorm = FloatArray(m)
         val bassNorm = FloatArray(m)
+        val highNorm = FloatArray(m)
         val harmNorm = FloatArray(m)
+        val percNorm = FloatArray(m)
         val kickNorm = FloatArray(m)
         val onsetNorm = FloatArray(m)
+        val driveNorm = FloatArray(m)
 
         val invE = if (maxRawEnergy > 1e-6f) 1f / maxRawEnergy else 0f
         val invBass = if (maxRawBass > 1e-6f) 1f / maxRawBass else 0f
+        val invHigh = if (maxRawHigh > 1e-6f) 1f / maxRawHigh else 0f
         val invHarm = if (maxRawHarm > 1e-6f) 1f / maxRawHarm else 0f
+        val invPerc = if (maxRawPerc > 1e-6f) 1f / maxRawPerc else 0f
         val invKick = if (maxRawKick > 1e-6f) 1f / maxRawKick else 0f
         val invOnset = if (maxRawOnset > 1e-6f) 1f / maxRawOnset else 0f
+        val hasPercDrive = maxRawPerc > 1e-6f
+        val hasHighDrive = maxRawHigh > 1e-6f
+        var maxDrive = 0f
 
         for (s in 0 until m) {
             energyNorm[s] = (rawEnergy[s] * invE).coerceIn(0f, 1f)
             bassNorm[s] = (rawBass[s] * invBass).coerceIn(0f, 1f)
+            highNorm[s] = (rawHigh[s] * invHigh).coerceIn(0f, 1f)
             harmNorm[s] = (rawHarm[s] * invHarm).coerceIn(0f, 1f)
+            percNorm[s] = (rawPerc[s] * invPerc).coerceIn(0f, 1f)
             kickNorm[s] = (rawKick[s] * invKick).coerceIn(0f, 1f)
             onsetNorm[s] = (rawOnset[s] * invOnset).coerceIn(0f, 1f)
             highSlope[s] = normalizedLinearSlope(beatHigh, sectionStarts[s], sectionEnds[s])
             onsetSlope[s] = normalizedLinearSlope(beatOnset, sectionStarts[s], sectionEnds[s])
+            val drive = when {
+                hasPercDrive && hasHighDrive -> 0.5f * percNorm[s] + 0.5f * highNorm[s]
+                hasPercDrive -> percNorm[s]
+                else -> highNorm[s]
+            }
+            driveNorm[s] = drive
+            if (drive > maxDrive) maxDrive = drive
+        }
+        if (maxDrive > 1e-6f) {
+            val invDrive = 1f / maxDrive
+            for (s in 0 until m) {
+                driveNorm[s] = (driveNorm[s] * invDrive).coerceIn(0f, 1f)
+            }
         }
 
         val sortedE = energyNorm.copyOf()
@@ -464,20 +502,36 @@ object StructureSsmAnalyzer {
         val medianE = sortedE[m / 2]
         val energySpread = maxE - minE
 
+        val sortedD = driveNorm.copyOf()
+        sortedD.sort()
+        val minD = sortedD[0]
+        val maxD = sortedD[m - 1]
+        val medianD = 0.5f * (sortedD[(m - 1) / 2] + sortedD[m / 2])
+        val driveSpread = maxD - minD
+
         val kinds = Array(m) { SectionKind.VERSE }
 
         if (m >= 2) {
             val dropThresh = max(0.72f * maxE, medianE + 0.12f * max(energySpread, 0.01f))
+            val driveDropThresh = max(0.76f * maxD, medianD + 0.10f * max(driveSpread, 0.01f))
             // Pass 1: Identify CHORUS_DROP, INTRO, BREAKDOWN, VERSE
             for (s in 0 until m) {
                 val e = energyNorm[s]
                 val b = bassNorm[s]
                 val k = kickNorm[s]
                 val h = harmNorm[s]
+                val p = percNorm[s]
+                val hi = highNorm[s]
+                val d = driveNorm[s]
 
                 val hasEnergyContrast = energySpread >= 0.15f
                 val isStrongKick = k >= 0.55f || b >= 0.65f
-                val isDrop = hasEnergyContrast && e >= dropThresh && isStrongKick
+                val isStandardDrop = hasEnergyContrast && e >= dropThresh && isStrongKick
+                val isBrickwallDrop = !hasEnergyContrast &&
+                    driveSpread >= BRICKWALL_DRIVE_SPREAD_MIN &&
+                    d >= driveDropThresh &&
+                    (isStrongKick || (p >= 0.70f && hi >= 0.65f))
+                val isDrop = isStandardDrop || isBrickwallDrop
 
                 kinds[s] = when {
                     isDrop -> SectionKind.CHORUS_DROP
@@ -625,8 +679,8 @@ object StructureSsmAnalyzer {
         val maxLen = max(srcLen, dstLen)
         if (minLen < 4) return 0f
 
-        // Direct aligned full-section comparison when lengths are comparable
-        var bestMeanDot = alignedMeanCosine(feat16, srcStart, dstStart, minLen)
+        // Direct aligned full-section comparison (including ±1..2 semitone cyclic chroma shifts)
+        var bestMeanDot = maxShiftedAlignedMeanCosine(feat16, srcStart, dstStart, minLen)
 
         // If one section is an extended repeat (e.g., 16 vs 32 beats), test bar-aligned offsets (step 4 beats)
         if (minLen >= 4 && maxLen > minLen) {
@@ -635,9 +689,9 @@ object StructureSsmAnalyzer {
             var off = 4
             while (off <= slack) {
                 val cand = if (srcIsLonger) {
-                    alignedMeanCosine(feat16, srcStart + off, dstStart, minLen)
+                    maxShiftedAlignedMeanCosine(feat16, srcStart + off, dstStart, minLen)
                 } else {
-                    alignedMeanCosine(feat16, srcStart, dstStart + off, minLen)
+                    maxShiftedAlignedMeanCosine(feat16, srcStart, dstStart + off, minLen)
                 }
                 if (cand > bestMeanDot) bestMeanDot = cand
                 off += 4
@@ -646,18 +700,38 @@ object StructureSsmAnalyzer {
         return bestMeanDot
     }
 
-    private fun alignedMeanCosine(
+    private fun maxShiftedAlignedMeanCosine(
         feat16: FloatArray,
         startA: Int,
         startB: Int,
         len: Int,
     ): Float {
+        var best = Float.NEGATIVE_INFINITY
+        for (shift in MOTIF_CHROMA_SHIFTS) {
+            val cand = alignedMeanCosineShifted(feat16, startA, startB, len, shift)
+            if (cand > best) best = cand
+        }
+        return best
+    }
+
+    private fun alignedMeanCosineShifted(
+        feat16: FloatArray,
+        startA: Int,
+        startB: Int,
+        len: Int,
+        chromaShift: Int,
+    ): Float {
         var totalDot = 0f
+        val shiftOffset = (chromaShift + 12) % 12
         for (k in 0 until len) {
             val aBase = (startA + k) * FEAT_DIM
             val bBase = (startB + k) * FEAT_DIM
             var dot = 0f
-            for (d in 0 until FEAT_DIM) {
+            for (c in 0 until 12) {
+                val shiftedC = (c + shiftOffset) % 12
+                dot += feat16[aBase + c] * feat16[bBase + shiftedC]
+            }
+            for (d in 12 until FEAT_DIM) {
                 dot += feat16[aBase + d] * feat16[bBase + d]
             }
             totalDot += dot

@@ -270,6 +270,8 @@ class CustomTrackStoreTest {
     @Test
     fun edgeCases_emptyObjectNullAndStringVersionAreQuarantined() {
         val corruptPayloads = listOf(
+            "empty_file" to "",
+            "whitespace_only" to "   \n\t ",
             "empty_obj" to "{}",
             "json_null" to "null",
             "string_version" to """{"version": "2", "tracks": []}""",
